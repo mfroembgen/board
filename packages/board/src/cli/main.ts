@@ -1146,18 +1146,15 @@ const onThisBoard = (): string[] => [
   ...(flags.as ? ['--as', flags.as] : []),
 ]
 
-/**
- * Where to go when the board won't take the credential sent: a token you passed is yours to replace, and so is
- * BOARD_TOKEN: logging in changes nothing while either is the one sent, or a workflow's own, where there's no login.
- */
+const REPLACE_TOKEN: Record<string, Recovery[]> = {
+  [PASSED]: [{ instruction: 'Pass a token it accepts' }],
+  BOARD_TOKEN: [{ instruction: 'Pass a token it accepts in BOARD_TOKEN, or unset it' }],
+  BOARD_TOKEN_COMMAND: [{ instruction: 'Make BOARD_TOKEN_COMMAND print a token it accepts, or unset it' }],
+  'GitHub Actions OIDC': [{ instruction: 'Pass a token it accepts in BOARD_TOKEN' }],
+}
+
 const loginRecoveries = (): Recovery[] =>
-  sent() === PASSED
-    ? [{ instruction: 'Pass a token it accepts' }]
-    : sent() === 'BOARD_TOKEN'
-      ? [{ instruction: 'Pass a token it accepts in BOARD_TOKEN, or unset it' }]
-      : sent() === 'GitHub Actions OIDC'
-        ? [{ instruction: 'Pass a token it accepts in BOARD_TOKEN' }]
-        : [{ instruction: 'Log in again', argv: ['vercel', 'login'] }]
+  REPLACE_TOKEN[sent() ?? ''] ?? [{ instruction: 'Log in again', argv: ['vercel', 'login'] }]
 
 /** Where to go from a 403: what you may do on this board, and who can let you do more. */
 const refusedRecoveries = (): Recovery[] => [
