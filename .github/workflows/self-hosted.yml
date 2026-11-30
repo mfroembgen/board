@@ -89,9 +89,18 @@ jobs:
           helm template board chart "$@" --set image.tag=12345 | grep -F 'image: "ghcr.io/mfroembgen/board:12345"'
         env:
           VERSION: ${{ steps.version.outputs.version }}
+      - name: Pack Board
+        working-directory: .
+        run: |
+          pnpm install --frozen-lockfile --filter @vercel/board...
+          pnpm --dir packages/board pack --pack-destination "$RUNNER_TEMP/cli"
+          test -f "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
       - name: Smoke-test the image on a read-only root
         run: |
-          docker build --tag board:check .
+          cp "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz" board-package.tgz
+          docker build --tag board:check --build-arg BOARD_PACKAGE=board-package.tgz .
           trap 'docker logs board' EXIT
           docker run -d --name board --read-only --tmpfs /tmp -v board-data:/data -p 127.0.0.1:8080:8080 \
             -e BOARD_PUBLIC_URL=http://127.0.0.1:8080/api/board \
@@ -100,12 +109,8 @@ jobs:
           curl -fs http://127.0.0.1:8080/api/board | grep -F '"audience":"http://127.0.0.1:8080/api/board"'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/board/channels)" = 401
           curl -fs http://127.0.0.1:8080/ | grep -F 'href="/sign-in'
-      - name: Pack the CLI
-        working-directory: .
-        run: |
-          pnpm install --frozen-lockfile --filter @vercel/board...
-          pnpm --dir packages/board pack --pack-destination "$RUNNER_TEMP/cli"
-          test -f "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz"
+          tar -xOzf board-package.tgz package/dist/inspect/app.js > "$RUNNER_TEMP/inspect.js"
+          test "$(sha256sum "$RUNNER_TEMP/inspect.js" | cut -d' ' -f1)" = "$(curl -fs http://127.0.0.1:8080/app.js | sha256sum | cut -d' ' -f1)"
         env:
           VERSION: ${{ steps.version.outputs.version }}
       - name: Smoke-test the CLI as people run it
@@ -228,6 +233,9 @@ jobs:
             fi
           fi
           printf 'image=%s\nchart=%s\n' "$image_action" "$chart_action" >> "$GITHUB_OUTPUT"
+      - name: Stage the verified package for the image
+        if: steps.published.outputs.image == 'push'
+        run: cp "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz" board-package.tgz
       - name: Publish image
         if: steps.published.outputs.image == 'push'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -237,6 +245,7 @@ jobs:
           push: true
           tags: ghcr.io/mfroembgen/board:${{ env.VERSION }}
           build-args: |
+            BOARD_PACKAGE=board-package.tgz
             VERSION=${{ env.VERSION }}
             REVISION=${{ github.sha }}
           provenance: true

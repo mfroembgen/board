@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { beforeAll, afterAll, describe, expect, it } from 'vitest'
 import { createBoardClient, type BoardClient } from '../src/client/client.ts'
 import { inspector, type InspectorHandler } from '../src/inspect/handler.ts'
@@ -38,17 +39,18 @@ const ask = (path: string, init: RequestInit = {}) => handle(new Request(`${ORIG
 
 describe('the inspector in a route handler', () => {
   it('serves the page under its base path for every route, its bundle there too', async () => {
+    const app = await ask('/board/app.js')
+    expect(app.status).toBe(200)
+    expect(app.headers.get('content-type')).toContain('javascript')
+    const digest = createHash('sha256').update(await app.text()).digest('hex')
     for (const path of ['/board', '/board/', '/board/c/ops', '/board/tasks', '/board/settings/access']) {
       const response = await ask(path)
       expect(response.status).toBe(200)
       expect(response.headers.get('content-security-policy')).toContain("script-src 'self'")
       const html = await response.text()
       expect(html).toContain('<meta name="inspect-base" content="/board">')
-      expect(html).toMatch(/<script type="module" src="\/board\/app\.js\?v=[^"]+"><\/script>/)
+      expect(html).toContain(`<script type="module" src="/board/app.js?v=${digest}"></script>`)
     }
-    const app = await ask('/board/app.js?v=1')
-    expect(app.status).toBe(200)
-    expect(app.headers.get('content-type')).toContain('javascript')
     expect((await ask('/elsewhere')).status).toBe(404)
     expect((await ask('/boardroom')).status).toBe(404)
   })

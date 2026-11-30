@@ -93,6 +93,14 @@ a:focus-visible, button:focus-visible, [role='separator']:focus-visible { outlin
 .brand .at { color: var(--faint); font-size: 11px; font-weight: 400; }
 .sidebar h2 { display: flex; align-items: center; justify-content: space-between; height: 18px; margin: 16px 8px 4px; font-size: 11px; font-weight: 500; color: var(--faint); }
 .sidebar h2 .tool { min-width: 20px; height: 20px; margin-right: -6px; padding: 0; color: var(--faint); }
+.sidebar h2.channel-heading { height: auto; margin: 8px 0 2px; }
+.sidebar h3.channel-heading { margin: 2px 0; }
+.sidebar .channel-toggle { width: 100%; color: var(--faint); font-size: 11px; font-weight: 500; text-align: left; }
+.sidebar h2 .channel-toggle { color: var(--muted); }
+.sidebar .channel-toggle:hover { color: var(--bright); }
+.sidebar .channel-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sidebar .channel-toggle svg, .sidebar .channel-toggle .dot { flex-shrink: 0; }
+.channel-group-body { padding-left: 12px; }
 .sidebar .item.settings { gap: 8px; color: var(--faint); font-size: 12px; }
 .sidebar .item.settings:hover, .sidebar .item.settings[aria-current='page'] { color: var(--bright); }
 .new-channel { display: flex; align-items: center; gap: 2px; margin: 2px 0 4px; }

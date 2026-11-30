@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { BoardClient, ProfileOption } from '../client/client.ts'
 import { InvalidProfileHeader, parseProfileHeader } from '../contract/profile-header.ts'
 import { ATTACHMENT_BYTES_MAX } from '../contract/schemas.ts'
@@ -33,7 +34,10 @@ export function inspector(options: { board: BoardClient; basePath: string }): In
   const { board } = options
   const base = options.basePath.replace(/\/+$/, '')
   // The page and who it starts as, each read once per instance.
-  const app = cached(installed)
+  const app = cached(async () => {
+    const script = await installed()
+    return script === null ? null : { script, revision: createHash('sha256').update(script).digest('hex') }
+  })
   const started = cached(async () => profileOf(await board.me()))
 
   async function proxy(request: Request, path: string, search: string): Promise<Response> {
@@ -93,14 +97,13 @@ export function inspector(options: { board: BoardClient; basePath: string }): In
     if (at === '/board' || at.startsWith('/board/')) return proxy(request, at.slice('/board'.length) || '/', url.search)
     if (request.method !== 'GET' && request.method !== 'HEAD') return text(405, 'method not allowed')
     if (at === '/app.js') {
-      const script = await app()
-      if (script === null) return text(503, "the inspector's UI isn't installed with @vercel/board")
-      // The page names it by board's version (`?v=`), so a browser keeps it until board is upgraded.
-      return new Response(script, { headers: { ...HEADERS, 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'private, max-age=31536000, immutable' } })
+      const bundle = await app()
+      if (bundle === null) return text(503, "the inspector's UI isn't installed with @vercel/board")
+      return new Response(bundle.script, { headers: { ...HEADERS, 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'private, max-age=31536000, immutable' } })
     }
     // A board that won't say who the handle is still gets its page, which says why when it asks.
-    const profile = await started().catch(() => null)
-    return new Response(shell({ token: TOKEN, profile, base, named: true }), {
+    const [profile, bundle] = await Promise.all([started().catch(() => null), app()])
+    return new Response(shell({ token: TOKEN, profile, base, named: true, revision: bundle?.revision }), {
       headers: { ...HEADERS, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': CSP },
     })
   }

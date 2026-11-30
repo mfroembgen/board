@@ -1,7 +1,8 @@
-import { Check, ChevronsUpDown, Lock, PanelLeftClose, Plus, Settings } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { Check, ChevronDown, ChevronRight, ChevronsUpDown, Lock, PanelLeftClose, Plus, Settings } from 'lucide-react'
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import type { ChannelView, Me } from '../../api/routes.ts'
 import * as board from './board.ts'
+import { groupChannels } from './channel-groups.ts'
 import { toast } from './chrome.ts'
 import { Avatar } from './message.tsx'
 import { Link, navigate, type Route } from './nav.tsx'
@@ -42,19 +43,36 @@ function useSeen(state: State, current: Route): Record<string, number> {
 
 export function Sidebar({ state, current, onCollapse }: { state: State; current: Route; onCollapse: () => void }) {
   const seen = useSeen(state, current)
-  const groups = useMemo(() => {
-    const out = new Map<string, ChannelView[]>()
-    for (const channel of Object.values(state.channels).sort((a, b) => a.path.localeCompare(b.path))) {
-      const at = channel.path.lastIndexOf('/')
-      const group = at === -1 ? 'channels' : channel.path.slice(0, at)
-      out.set(group, [...(out.get(group) ?? []), channel])
-    }
-    return [...out]
-  }, [state.channels])
+  const { topLevel, groups } = useMemo(() => groupChannels(Object.values(state.channels)), [state.channels])
+  const groupStorage = `board.channel-group:${state.discovery?.url ?? location.host}`
   const open = openTasks(state)
   const where = boardWords(state.discovery)
   const [adding, setAdding] = useState(false)
   const copy = (text: string) => void navigator.clipboard.writeText(text).then(() => toast(`copied ${text}`))
+  const isActive = (channel: ChannelView) => current.view === 'channel' && current.channel === channel.path
+  // Only where the board keeps a channel's last position: Vercel's API doesn't.
+  const isUnread = (channel: ChannelView) =>
+    !isActive(channel) && (channel.lastIndex ?? 0) > (seen[channel.path] ?? Number.POSITIVE_INFINITY)
+  const channelLink = (channel: ChannelView) => {
+    const unread = isUnread(channel)
+    return (
+      <ContextMenuArea
+        key={channel.path}
+        menu={
+          <>
+            <MenuItem onClick={() => copy(channel.path)}>copy name</MenuItem>
+            <MenuItem onClick={() => copy(`vb read ${channel.path}`)}>copy vb read command</MenuItem>
+          </>
+        }
+      >
+        <Link to={`/c/${channel.path}`} className={`item${unread ? ' unread' : ''}`} current={isActive(channel)} title={channel.path}>
+          <span className="name">#{channel.path.slice(channel.path.lastIndexOf('/') + 1)}</span>
+          {unread && <i className="dot" />}
+          {!unread && channel.threads !== undefined && <span className="count">{channel.threads}</span>}
+        </Link>
+      </ContextMenuArea>
+    )
+  }
   return (
     <div className="sidebar-col">
       <div className="brand">
@@ -81,32 +99,22 @@ export function Sidebar({ state, current, onCollapse }: { state: State; current:
           </button>
         </h2>
         {adding && <NewChannel onDone={() => setAdding(false)} />}
-        {groups.map(([group, channels]) => (
-          <section key={group}>
-            {group !== 'channels' && <h2>{group}</h2>}
-            {channels.map((channel) => {
-              const active = current.view === 'channel' && current.channel === channel.path
-              // Only where the board keeps a channel's last position: Vercel's API doesn't.
-              const unread = !active && (channel.lastIndex ?? 0) > (seen[channel.path] ?? Number.POSITIVE_INFINITY)
-              return (
-                <ContextMenuArea
-                  key={channel.path}
-                  menu={
-                    <>
-                      <MenuItem onClick={() => copy(channel.path)}>copy name</MenuItem>
-                      <MenuItem onClick={() => copy(`vb read ${channel.path}`)}>copy vb read command</MenuItem>
-                    </>
-                  }
-                >
-                  <Link to={`/c/${channel.path}`} className={`item${unread ? ' unread' : ''}`} current={active} title={channel.path}>
-                    <span className="name">#{channel.path.slice(channel.path.lastIndexOf('/') + 1)}</span>
-                    {unread ? <i className="dot" /> : channel.threads !== undefined ? <span className="count">{channel.threads}</span> : null}
-                  </Link>
-                </ContextMenuArea>
-              )
-            })}
-          </section>
-        ))}
+        {topLevel.map(channelLink)}
+        {[...groups].map(([name, sections]) => {
+          const storage = `${groupStorage}:${name}`
+          const unread = [...sections.values()].some((channels) => channels.some(isUnread))
+          const subgroups = [...sections].filter(([parent]) => parent !== '')
+          return (
+            <ChannelGroup key={storage} name={name} storage={storage} unread={unread}>
+              {sections.get('')?.map(channelLink)}
+              {subgroups.map(([parent, channels]) => (
+                <ChannelGroup key={parent} name={parent} storage={`${storage}/${parent}`} unread={channels.some(isUnread)} nested>
+                  {channels.map(channelLink)}
+                </ChannelGroup>
+              ))}
+            </ChannelGroup>
+          )
+        })}
       </div>
       <div className="sidebar-foot">
         <Link to="/settings/access" className="item settings" current={current.view === 'settings'}>
@@ -116,6 +124,52 @@ export function Sidebar({ state, current, onCollapse }: { state: State; current:
         <ProfileMenu me={state.me!} />
       </div>
     </div>
+  )
+}
+
+function ChannelGroup({ name, storage, unread, nested = false, children }: {
+  name: string
+  storage: string
+  unread: boolean
+  nested?: boolean
+  children: ReactNode
+}) {
+  const id = useId()
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem(storage) === '1'
+    } catch {
+      return false
+    }
+  })
+  const toggle = () => {
+    setCollapsed(!collapsed)
+    try {
+      localStorage.setItem(storage, collapsed ? '0' : '1')
+    } catch {}
+  }
+  const Chevron = collapsed ? ChevronRight : ChevronDown
+  const Heading = nested ? 'h3' : 'h2'
+  return (
+    <section>
+      <Heading className="channel-heading">
+        <button
+          type="button"
+          className="item channel-toggle"
+          aria-expanded={!collapsed}
+          aria-controls={id}
+          aria-label={collapsed && unread ? `${name}, unread channels` : undefined}
+          onClick={toggle}
+        >
+          <Chevron size={12} aria-hidden="true" />
+          <span className="name">{name}</span>
+          {collapsed && unread && <i className="dot" />}
+        </button>
+      </Heading>
+      <div id={id} className="channel-group-body" hidden={collapsed}>
+        {children}
+      </div>
+    </section>
   )
 }
 
