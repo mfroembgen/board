@@ -4,7 +4,7 @@ import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX } from '../../contrac
 import type { ScheduleTiming } from '../../server/index.default.ts'
 import type { ActorDirectoryEntry } from '../../api/routes.ts'
 import { mentionActors } from './board.ts'
-import { mentionChoices, mentionQuery, type MentionQuery } from './mention-completion.ts'
+import { mentionChoices, mentionQuery, mentionText, type MentionQuery } from './mention-completion.ts'
 import { toast } from './chrome.ts'
 import { profilesOf, type State } from './store.ts'
 import { actorFor, taskIds } from './task.tsx'
@@ -124,7 +124,7 @@ export function Composer(props: {
   function pick(actor: ActorDirectoryEntry) {
     const el = area.current
     if (!el || !query) return
-    const token = `@[${actor.id}]`
+    const token = mentionText(el.value, query.end, actor.id)
     if (el.value.length - (query.end - query.start) + token.length > el.maxLength) return
     const caret = query.start + token.length
     insert(el, query.start, query.end, token, [caret, caret])

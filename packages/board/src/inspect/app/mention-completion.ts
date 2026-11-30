@@ -1,33 +1,32 @@
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
 import type { ActorDirectoryEntry } from '../../api/routes.ts'
 
 export type MentionQuery = { start: number; end: number; text: string }
 
+const markdown = unified().use(remarkParse)
+
+type MarkdownNode = {
+  type: string
+  position?: { start: { offset?: number }; end: { offset?: number } }
+  children?: MarkdownNode[]
+}
+
+function codeBlocks(node: MarkdownNode): [number, number][] {
+  const start = node.position?.start.offset
+  const end = node.position?.end.offset
+  if (node.type === 'code' && start !== undefined && end !== undefined) return [[start, end]]
+  return node.children?.flatMap(codeBlocks) ?? []
+}
+
 function protectedMarkdown(prefix: string): boolean {
-  let fence: { mark: string; depth: number } | null = null
+  const blocks = codeBlocks(markdown.parse(prefix))
+  if (blocks.at(-1)?.[1] === prefix.length) return true
+  let prose = prefix
+  for (const [start, end] of blocks.toReversed()) prose = prose.slice(0, start) + '\n\n' + prose.slice(end)
   let inline = 0
   let destination = 0
-  const lines = prefix.split(/\r?\n/)
-  for (const [index, line] of lines.entries()) {
-    const quote = /^(?: {0,3}>[ \t]?)+/.exec(line)?.[0] ?? ''
-    const depth = quote.split('>').length - 1
-    const content = line.slice(quote.length)
-    if (fence && depth < fence.depth) fence = null
-    if (fence) {
-      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(content)?.[1]
-      if (depth === fence.depth && closing && closing[0] === fence.mark[0] && closing.length >= fence.mark.length) fence = null
-      continue
-    }
-    if (/^(?: {4}| {0,3}\t)/.test(content)) {
-      if (index === lines.length - 1) return true
-      continue
-    }
-    const opener = /^ {0,3}(?:(`{3,})[^`]*$|(~{3,}))/.exec(content)
-    const opening = opener?.[1] ?? opener?.[2]
-    if (opening) {
-      fence = { mark: opening, depth }
-      inline = destination = 0
-      continue
-    }
+  for (const content of prose.split(/\r?\n/)) {
     if (!content.trim()) inline = destination = 0
     for (const [mark] of content.matchAll(/(?<!\\)(?:`+|\]\(|[()])/g)) {
       if (destination) {
@@ -39,7 +38,7 @@ function protectedMarkdown(prefix: string): boolean {
       else if (mark === '](') destination = 1
     }
   }
-  return fence !== null || inline > 0 || destination > 0
+  return inline > 0 || destination > 0
 }
 
 export function mentionQuery(text: string, start: number, end: number): MentionQuery | null {
@@ -51,6 +50,12 @@ export function mentionQuery(text: string, start: number, end: number): MentionQ
   const handle = word.replace(/[./-]+$/, '')
   if (start > match.index + 1 + handle.length) return null
   return { start: match.index, end: match.index + 1 + handle.length, text: match[1]!.toLowerCase() }
+}
+
+export function mentionText(text: string, end: number, id: string): string {
+  const next = text[end]
+  const separator = next && /[\s\p{P}]/u.test(next) ? '' : ' '
+  return `@[${id}]${separator}`
 }
 
 function rank(actor: ActorDirectoryEntry, query: string): number {

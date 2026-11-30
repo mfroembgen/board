@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { BoardEventView, MessageView } from '../src/api/routes.ts'
 import * as store from '../src/inspect/app/store.ts'
-import { mentionChoices, mentionQuery } from '../src/inspect/app/mention-completion.ts'
+import { mentionChoices, mentionQuery, mentionText } from '../src/inspect/app/mention-completion.ts'
 import { notice } from '../src/inspect/app/words.ts'
 
 const ME = { actor: 'vercel:user:u_julian', handle: 'julian' }
@@ -132,6 +132,7 @@ describe('completing a draft mention', () => {
 it.each([
   '    @ada', '\t@ada', '>     @ada', '```ts\n@ada', '> ~~~ts\n> @ada',
   '> > ```ts\n> > @ada', '``@ada', '~~~\n@code\n~~~ @ada',
+  '100. sample\n     ```ts\n     @ada', '- sample\n\n      @ada',
 ])('keeps completion closed in %s', (text) => {
   expect(mentionQuery(text, text.length, text.length)).toBeNull()
 })
@@ -139,7 +140,7 @@ it.each([
 it.each(['.', ',', ': ', '  now', ')', '\nnext'])('keeps %j after a completed handle', (suffix) => {
   const text = `Ask @ada${suffix}`
   const { start, end } = mentionQuery(text, 7, 7)!
-  expect(text.slice(0, start) + `@[${ADA}]` + text.slice(end)).toBe(`Ask @[${ADA}]${suffix}`)
+  expect(text.slice(0, start) + mentionText(text, end, ADA) + text.slice(end)).toBe(`Ask @[${ADA}]${suffix}`)
 })
 
 it('opens completion after quoted fenced code', () => {
@@ -154,4 +155,25 @@ it('keeps the projected message author when the feed has the source actor', () =
   const projected = message(1, 'hello', { by: { actor, principal: actor, profile: null }, author })
   const state = store.merge({ ...store.initialState, actors: { [actor]: raw } }, [projected])
   expect(store.shown(state, projected.id)?.author).toEqual(author)
+})
+
+it.each(['100. sample\n     @ada', '- sample\n  ```\n  @code\n  ```\n  @ada'])('completes ordinary list continuation in %s', (text) => {
+  expect(mentionQuery(text, text.length, text.length)?.text).toBe('ada')
+})
+
+it('shows a fresh source author after the link is quarantined', () => {
+  const actor = 'gitlab:user:12'
+  const raw = { kind: 'external' as const, handle: 'old-name', name: 'Old Name', avatar: null }
+  const author = { ...raw, handle: 'ada', name: 'Ada Rivera', canonicalId: ADA }
+  const linked = message(1, 'hello', { by: { actor, principal: actor, profile: null }, author })
+  const state = store.merge({ ...store.initialState, actors: { [actor]: author } }, [linked])
+  const refreshed = store.merge(state, [{ ...linked, author: raw }])
+  expect(store.shown(refreshed, linked.id)?.author).toEqual(raw)
+})
+
+it('leaves a boundary before typing another word after a completion', () => {
+  const text = 'Ask @ada'
+  const { start, end } = mentionQuery(text, text.length, text.length)!
+  const completed = text.slice(0, start) + mentionText(text, end, ADA)
+  expect(completed + 'smith').toBe(`Ask @[${ADA}] smith`)
 })
