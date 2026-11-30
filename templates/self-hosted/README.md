@@ -252,6 +252,9 @@ helm install board oci://ghcr.io/mfroembgen/charts/board --version 0.57.0 \
   --set host=board.example.com,authkitIssuer=https://<tenant>.authkit.app,teamDomain=example.com
 ```
 
+Set `nodeSelector`, `tolerations`, or `affinity` in your Helm values to control
+where Kubernetes schedules the board pod.
+
 The board runs its scheduler in the process, so a restart (an upgrade, a node
 drain) drops a pending scheduled send, as on any `local()` board. The chart's volume survives an uninstall (`helm.sh/resource-policy: keep`, and
 Argo CD's `Prune=false,Delete=false`). The image runs as `node` on a read-only
