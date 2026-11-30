@@ -198,6 +198,7 @@ export interface Backend extends ProtocolMethods {
    * pulls its inbox, starts threads, and delivers only through the keys it holds. Every key, when left out.
    */
   syncedHere?(key: string): Promise<boolean>
+  identities?: import('./identities.ts').ResolveIdentities | undefined
   /** Its grants, for a backend that keeps them (`local()`): board() checks requests against them. */
   readonly trust?: Trust
   /**

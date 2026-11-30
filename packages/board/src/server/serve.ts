@@ -479,16 +479,16 @@ export async function createServe(context: BoardContext): Promise<Serve> {
    * candidate: the writer is never refused for a length they didn't type.
    */
   function settler(caller: Caller, signal: AbortSignal) {
-    let listed: Promise<MentionedActor[]> | null = null
+    let listed: Promise<(MentionedActor & { aliases?: string[] | undefined })[]> | null = null
     // Platform users, whose handle is whatever their platform calls them: see `prefer` below.
     const external = new Set<string>()
     // A caller that may not list the board's actors can name no one by handle.
     const actors = () =>
       (listed ??= backend.actors(caller, {}, signal).then(
         (answer) =>
-          answer.actors.map(({ id, handle, name, kind }) => {
+          answer.actors.map(({ id, handle, name, kind, aliases }) => {
             if (kind === 'external') external.add(id)
-            return { id, handle, name }
+            return { id, handle, name, ...(aliases ? { aliases } : {}) }
           }),
         (error: unknown) => {
           if (error instanceof HttpError && (error.status === 403 || error.status === 404)) return []
@@ -506,7 +506,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
       if (id !== undefined) {
         try {
           const { message, replies } = await backend.message(caller, { id }, signal)
-          for (const written of [message, ...replies]) writers.add(written.by.actor)
+          for (const written of [message, ...replies]) writers.add(written.author?.canonicalId ?? written.by.actor)
         } catch (error) {
           if (!(error instanceof HttpError && error.status === 404)) throw error
         }
@@ -1080,6 +1080,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
   ) as unknown as ProtocolMethods
   engine?.bind({
     backend: synced,
+    identities: backend.identities,
     client: (platform, trigger) => clientAs({ platform: { author: platform.author, key: platform.key, respond: platform.respond }, origin: { via: platform.via } }, trigger),
     syncedHere: async (key) => (backend.syncedHere ? backend.syncedHere(key) : true),
   })

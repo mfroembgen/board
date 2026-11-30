@@ -115,6 +115,7 @@ export abstract class SyncProvider<E extends ProviderEvent = ProviderEvent> {
 
   async findByEmail(_email: string): Promise<ExternalAuthor | null> { return null }
   mention(_actor: Actor): string | null { return null }
+  resolveMention?(actor: Actor): Promise<string | null>
   /**
    * How this platform mentions one of its users by their ID alone (`slack:user:U0456` as
    * `<@U0456>`), for one the board hasn't met. Null where a mention needs more than an ID, as

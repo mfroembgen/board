@@ -35,6 +35,7 @@ export function deploymentIdentity(actor: string, handle: string): Identity {
 }
 
 export type WriteContext = {
+  identities?: import('./identities.ts').ResolveIdentities | undefined
   session: BoardSession
   /** The board's tables, where writes check what they write to. */
   reads: BoardReads
@@ -540,7 +541,10 @@ export async function landedBatch(ctx: WriteContext, identity: Identity, rootId:
 const shownTo = (shown: MessageView, access: Access, sent: string): MessageView => (!access.readable(shown.channel) ? { ...shown, text: sent } : shown)
 
 /** The writer, as the reader of the view its write returns. Only a link to a board message needs a lookup. */
-const readerFor = (ctx: WriteContext, access: Access, message: Message): Promise<Reader> => ctx.reads.reader(access, [message])
+const readerFor = async (ctx: WriteContext, access: Access, message: Message): Promise<Reader> => ({
+  ...await ctx.reads.reader(access, [message]),
+  identities: await ctx.identities?.(),
+})
 
 /**
  * Refuses an external thread another board thread is synced with: taking it

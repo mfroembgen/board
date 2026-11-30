@@ -5,6 +5,7 @@ import { A2Error, idempotentId, reducer } from 'experimental-a2'
 import { consumer, createServer, type A2Scheduler, type ConsumerContext } from 'experimental-a2/server'
 import { boardContract, inboxContract, INBOXES_SESSION, inboxSession, SCHEDULES_SESSION, type InboxEvent } from '../contract/contract.ts'
 import { BOARD_SESSION, type BoardEvent, type BoardEvents } from '../contract/events.ts'
+import { directory, type ResolveIdentities } from './identities.ts'
 import { createTrust } from './trust.ts'
 import { createSchemas } from './schemas.ts'
 import type { ExternalAuthor, Link, Origin } from '../contract/external.ts'
@@ -56,6 +57,7 @@ export type A2Options = {
    * platform's files where they are. `local()` always passes one.
    */
   blob?: BlobStore
+  identities?: ResolveIdentities | undefined
 }
 
 const boardServer = (options: A2Options) =>
@@ -251,6 +253,8 @@ function build(options: A2Options, binding: BoardBinding) {
     run: (id, event, trigger, attempt) => binding.run(id, event, { trigger, attempt }),
     store: log,
     scheduler: options.scheduler,
+    identities: options.identities,
+    actorsIn,
     registered: { state: registry.state, accessNow: (principal) => binding.accessNow(principal) },
   })
   const schedules = createSchedules({ store: log, scheduler: options.scheduler })
@@ -295,7 +299,7 @@ function build(options: A2Options, binding: BoardBinding) {
   })
   const session = server.session(BOARD_SESSION)
   const reads = createReads(store.tables, session, projection)
-  const writes: WriteContext = { session, reads }
+  const writes: WriteContext = { session, reads, identities: options.identities }
 
   /** Sync's inbound: each platform event board()'s sync pushed here, one platform thread at a time. */
   const inbound = consumer({
@@ -510,15 +514,19 @@ function build(options: A2Options, binding: BoardBinding) {
       const { principal, actor } = (await identityOf(caller))
       const { state, index } = await session.state(actorsReducer)
       // A reader of every channel sees everyone; anyone else, who wrote, was mentioned by ID, or reacted where they read, and themselves.
-      let seen: ((id: string) => boolean) | null = null
-      if (!principal.access.readsAll) {
-        const ids = await actorsIn(principal.access)
-        ids.add(actor.id)
-        seen = (id) => ids.has(id)
-      }
+      const visible = principal.access.readsAll ? null : await actorsIn(principal.access)
+      visible?.add(actor.id)
+      const identities = ownSync(caller) ? undefined : await options.identities?.()
       const wanted = only ? new Set(only) : null
+      if (identities) {
+        const actors = directory(state, identities, visible, wanted).map((actor) => {
+          const via = viaOfRecord(actor)
+          return via ? { ...actor, via } : actor
+        }).sort((a, b) => a.handle.localeCompare(b.handle))
+        return { actors, cursor: ref(index) }
+      }
       const actors = (wanted ? [...wanted].flatMap((id) => (Object.hasOwn(state.byId, id) ? [state.byId[id]!] : [])) : Object.values(state.byId))
-        .filter((a) => seen === null || seen(a.id))
+        .filter((a) => visible === null || visible.has(a.id))
         .sort((a, b) => a.handle.localeCompare(b.handle))
         .map((found) => {
           const { host: _host, via: _via, ...a } = found
@@ -536,7 +544,7 @@ function build(options: A2Options, binding: BoardBinding) {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         limit,
       })
-      const reader = await reads.reader(principal.access, messages)
+      const reader = { ...await reads.reader(principal.access, messages), identities: await options.identities?.() }
       // A page after a cursor that its limit cut short stops at its last message, so reading on from its cursor
       // reaches the rest; any other has all there is, up to where the board is now.
       const stopped = query.after !== undefined && messages.length === limit ? messages.at(-1)!.id : position
@@ -545,13 +553,16 @@ function build(options: A2Options, binding: BoardBinding) {
     async threads(caller, query) {
       const { principal, actor } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
-      const { filter, through } = await readable(toMessageFilter(query, { me: { id: actor.id, handle: actor.handle }, actors, access: principal.access }), principal.access)
+      const { access } = principal
+      const identities = await options.identities?.()
+      const visibleActors = identities && !access.readsAll && (query.by !== undefined || query.mentions !== undefined) ? await actorsIn(access) : undefined
+      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, identities, visibleActors }), access)
       const { threads, position, older } = await reads.threads(filter, {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         ...(query.before !== undefined ? { before: olderAt(query.before) } : {}),
         limit: query.limit ?? 50,
       })
-      const reader = await reads.reader(principal.access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root])))
+      const reader = { ...await reads.reader(access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), identities }
       return {
         threads: threads.map((t) => ({ message: view(t.root, actors, reader), replies: t.replies, last: t.last && view(t.last, actors, reader) })),
         cursor: ref(Math.min(position, through)),
@@ -570,7 +581,7 @@ function build(options: A2Options, binding: BoardBinding) {
       if (from === -1) throw new HttpError(400, 'invalid_request', `after: ${after} isn't a message of this thread`)
       const rest = all.slice(from)
       const replies = limit === undefined ? rest : after === undefined ? rest.slice(-limit) : rest.slice(0, limit)
-      const reader = await reads.reader(principal.access, messages)
+      const reader = { ...await reads.reader(principal.access, messages), identities: await options.identities?.() }
       return {
         message: view(root!, actors, reader),
         replies: replies.map((reply) => view(reply, actors, reader)),
@@ -808,7 +819,7 @@ function build(options: A2Options, binding: BoardBinding) {
         const matches = await pull(queue, { ...pulling, now: Date.now() })
         if (matches.length > 0) {
           // Each was made for what its registrant could read when it matched: its links show what it may read now.
-          const reader = await reads.readerOf(principal.access, matches.flatMap((match) => viewLinkedIds(match.event)))
+          const reader = { ...await reads.readerOf(principal.access, matches.flatMap((match) => viewLinkedIds(match.event))), identities: await options.identities?.() }
           return { matches: matches.map((match) => ({ ...match, event: viewedBy(match.event, reader) })) }
         }
         if (Date.now() >= deadline || signal.aborted) return { matches }
@@ -827,7 +838,12 @@ function build(options: A2Options, binding: BoardBinding) {
       const { principal, actor } = (await identityOf(caller))
       const after = query.after !== undefined ? cursorAt(query.after) : undefined
       const { state: actors } = await session.state(actorsReducer)
-      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: { id: actor.id, handle: actor.handle }, actors, access: principal.access }
+      const { access } = principal
+      const identities = await options.identities?.()
+      const viewer = principal.kind === 'person' ? { id: principal.id, handle: principal.handle } : undefined
+      const needsAliases = query.by !== undefined || query.mentions !== undefined || (viewer && identities?.person(viewer.id))
+      const visibleActors = identities && !access.readsAll && needsAliases ? await actorsIn(access) : undefined
+      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, identities, visibleActors }
       const { events, cursor } = query.last !== undefined ? await lastFeed(feed, query.last, signal) : await pollFeed(feed, (query.wait ?? 0) * 1000, signal)
       return { events, cursor: ref(cursor) }
     },
@@ -1419,6 +1435,7 @@ export function a2(options: A2Options) {
     ...methods,
     // Everything it answers is the protocol's.
     routes: [] as BackendRoute[],
+    identities: options.identities,
     // The board lives here: board() lets its people and own deployments in by default.
     keeps: true,
     // Its grants, in its log: board() checks requests against them.

@@ -101,6 +101,7 @@ export function replaceMentions(text: string, replace: (token: MentionToken, wri
 
 /** An actor as a write's answer names them. */
 export type MentionedActor = { id: string; handle: string; name: string }
+type MentionCandidate = MentionedActor & { aliases?: readonly string[] | undefined }
 
 /**
  * What became of an `@handle` a write typed. With `actor`, it named that one actor and the text now
@@ -123,7 +124,7 @@ const HOLDABLE = /^[^\]\s]+$/
  */
 export function settleMentions(
   text: string,
-  actors: readonly MentionedActor[],
+  actors: readonly MentionCandidate[],
   prefer: (candidates: readonly MentionedActor[]) => MentionedActor | null = () => null,
 ): { text: string; mentions: Mentioned[] } {
   const found = new Map<string, Mentioned>()
@@ -131,7 +132,7 @@ export function settleMentions(
     if (token.kind !== 'handle') return null
     let mention = found.get(token.handle)
     if (!mention) {
-      const named = (of: (handle: string) => string) => actors.filter((actor) => of(actor.handle.toLowerCase()) === token.handle && HOLDABLE.test(actor.id))
+      const named = (of: (handle: string) => string) => actors.filter((actor) => HOLDABLE.test(actor.id) && [actor.handle, ...(actor.aliases ?? [])].some((handle) => of(handle.toLowerCase()) === token.handle))
       const full = named((handle) => handle)
       const actor = full.length === 1 ? full[0]! : full.length > 1 ? prefer(full) : null
       const under = full.length > 0 || token.handle.includes('/') ? full : named((handle) => handle.slice(handle.indexOf('/') + 1))

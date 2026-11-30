@@ -1,3 +1,4 @@
+import { displayActor, type IdentitySnapshot, type LinkedPerson } from './identities.ts'
 import { carried } from './carried.ts'
 import type { z } from 'zod'
 import type { ActorView, Filters, LinkView, MessageView, BoardEventView, TaskView } from '../api/routes.ts'
@@ -26,11 +27,11 @@ const HIDDEN = new Set(['actor.seen', 'message.synced', 'message.files_synced', 
 /** Whether the board checked who an actor is, as people see them, at their last write (`actor.seen`'s `verified`). */
 export const verifiedRecord = (actor: Pick<Actor, 'verified'>): boolean => actor.verified === true
 
-export function actorView(actors: ActorsState, id: string): ActorView | null {
+export function actorView(actors: ActorsState, id: string, identities?: IdentitySnapshot): ActorView | null {
   const author = own(actors.byId, id)
   if (!author) return null
   const via = viaOfRecord(author)
-  return {
+  return displayActor({
     kind: author.kind,
     handle: author.handle,
     name: author.name,
@@ -38,7 +39,7 @@ export function actorView(actors: ActorsState, id: string): ActorView | null {
     ...(via ? { via } : {}),
     ...(author.platform ? { platform: author.platform } : {}),
     ...(verifiedRecord(author) ? { verified: true as const } : {}),
-  }
+  }, id, identities)
 }
 
 /**
@@ -56,7 +57,7 @@ export function viaOfRecord(actor: Pick<Actor, 'id' | 'handle' | 'via'>): Via | 
  * can't read shows nothing of it. `channelOf` says where a linked message is,
  * for a reader that can't read every channel.
  */
-export type Reader = { access: Access; channelOf: (message: number) => string | undefined }
+export type Reader = { access: Access; channelOf: (message: number) => string | undefined; identities?: IdentitySnapshot | undefined }
 
 /** The board's own code, which reads every channel: it needs no messages to say so. */
 export const OWN_CODE: Reader = { access: FULL_ACCESS, channelOf: () => undefined }
@@ -95,13 +96,17 @@ export const viewLinkedIds = (view: BoardEventView): number[] =>
  * registrant may read then.
  */
 export function viewedBy(view: BoardEventView, reader: Reader): BoardEventView {
-  if (reader.access.readsAll) return view
+  if (reader.access.readsAll && !reader.identities) return view
   const shown = structuredClone(view) as BoardEventView & { payload?: { links?: LinkView[] }; message?: MessageView; before?: MessageView }
   // A ref that names nothing here (0) has no channel, so it hides too.
   const reread = (links: LinkView[]) => readableLinks(links.map((link) => ({ ...link, message: link.message === null ? null : (indexOf(link.message) ?? 0) })), reader)
   if (shown.payload?.links) shown.payload.links = reread(shown.payload.links)
   if (shown.message) shown.message.links = reread(shown.message.links)
   if (shown.before) shown.before.links = reread(shown.before.links)
+  if (shown.actor) shown.actor = displayActor(shown.actor, shown.actor.id, reader.identities)
+  for (const message of [shown.message, shown.before]) {
+    if (message?.author) message.author = displayActor(message.author, message.by.actor, reader.identities)
+  }
   return shown
 }
 
@@ -146,7 +151,7 @@ export function view(message: Message, actors: ActorsState, reader: Reader): Mes
     reactions: Object.fromEntries(
       Object.entries(message.reactions).map(([emoji, ids]) => [emoji, [...ids]]),
     ),
-    author: actorView(actors, message.by.actor),
+    author: actorView(actors, message.by.actor, reader.identities),
     // Written on the board, so checked when it was: what a sync brought in, a whole message or an
     // edit of one, is a platform's text.
     blocks: message.from === null && !platformText ? blocksIn(message.text) : [],
@@ -171,13 +176,48 @@ export function whoIs(value: string, actors: ActorsState): { actors: Set<string>
  * not a person's agents, which their handle covers. It needs no record of them, so it holds for
  * someone who has yet to post. Anyone else is `whoIs`.
  */
-function authorOf(value: string, context: { me: Me | null; actors: ActorsState }): { actors: Set<string>; principals: Set<string> } {
-  if (value === 'me' && context.me) return { actors: new Set([context.me.id]), principals: new Set() }
-  return whoIs(value, context.actors)
+function authorOf(value: string, context: IdentityFilter): { actors: Set<string>; principals: Set<string> } {
+  const me = value === 'me' ? context.me : null
+  const who = me ? { actors: new Set([me.id]), principals: new Set<string>() } : whoIs(value, context.actors)
+  for (const person of matchingPeople(me?.id ?? value, context)) {
+    who.actors.add(person.actor.id)
+    for (const account of person.accounts) if (visibleActor(account.id, context)) who.actors.add(account.id)
+    if (!me) who.principals.add(person.actor.id)
+  }
+  return who
 }
 
 /** The caller, as `--mentions me` names them: their actor ID and handle. */
 export type Me = { id: string; handle: string }
+
+export type IdentityFilter = {
+  me: Me | null
+  actors: ActorsState
+  access: Access
+  identities?: IdentitySnapshot | undefined
+  visibleActors?: ReadonlySet<string> | undefined
+}
+
+const visibleActor = (id: string, context: IdentityFilter) => context.access.readsAll || context.visibleActors?.has(id) === true || context.me?.id === id
+
+function matchingPeople(value: string, context: IdentityFilter) {
+  const { identities, actors } = context
+  if (!identities) return []
+  const exact = identities.person(value)
+  if (exact?.actor.id === value && visibleActor(value, context)) return [exact]
+  if (exact || value.includes(':') || value.includes('/')) return []
+  const people = new Map<string, LinkedPerson>()
+  for (const id of actorSet(value, actors)) {
+    const person = identities.person(id)
+    if (person && visibleActor(id, context)) people.set(person.actor.id, person)
+  }
+  for (const person of identities.people()) {
+    if (person.actor.handle.toLowerCase() !== value.toLowerCase()) continue
+    if (visibleActor(person.actor.id, context) || person.accounts.some(({ id }) => visibleActor(id, context)))
+      people.set(person.actor.id, person)
+  }
+  return [...people.values()]
+}
 
 /**
  * What a `--mentions` value matches in a message's text (`mentionTerms`): `me` is the caller's handle
@@ -186,11 +226,25 @@ export type Me = { id: string; handle: string }
  * channel also gets each actor the value names, by ID or by handle, through their other name: their
  * handle and ID. Anyone else doesn't, since that would say who goes by what where it can't read.
  */
-export function mentionFilter(value: string, context: { me: Me | null; actors: ActorsState; access: Access }): NonNullable<MessageFilter['mentions']> {
-  if (value === 'me') return { terms: context.me === null ? [] : meTerms(context.me), prefixes: [] }
+export function mentionFilter(value: string, context: IdentityFilter): NonNullable<MessageFilter['mentions']> {
+  if (value === 'me' && !context.me) return { terms: [], prefixes: [] }
+  const identity = value === 'me' ? context.me : null
+  const terms = new Set(identity ? meTerms(identity) : [mentionTerm(value)])
+  const prefixes = new Set<string>()
+  const exactAccount = context.identities?.person(value)
+  if (exactAccount && exactAccount.actor.id !== value) return { terms: [...terms], prefixes: [] }
+  for (const person of matchingPeople(identity?.id ?? value, context)) {
+    terms.add(person.actor.id).add(mentionTerm(person.actor.handle))
+    for (const { id } of person.accounts) {
+      if (!visibleActor(id, context)) continue
+      terms.add(id)
+      const actor = own(context.actors.byId, id)
+      if (!identity && actor) terms.add(mentionTerm(actor.handle))
+    }
+  }
+  if (identity) return { terms: [...terms], prefixes: [] }
   const under = (name: string) => (name.includes(':') ? `${name}+` : `${mentionTerm(name)}/`)
-  const terms = new Set([mentionTerm(value)])
-  const prefixes = new Set([under(value)])
+  prefixes.add(under(value))
   if (!context.access.readsAll) return { terms: [...terms], prefixes: [...prefixes] }
   for (const id of actorSet(value, context.actors)) {
     const actor = own(context.actors.byId, id)!
@@ -220,7 +274,7 @@ const hasLabel = (labels: Record<string, string>, [key, values]: LabelFilter) =>
  */
 export function compileFilter(
   filters: ParsedFilters,
-  context: { me: Me | null; actors: ActorsState; messages?: MessagesState; access: Access },
+  context: IdentityFilter & { messages?: MessagesState },
 ): (message: Message | undefined) => boolean {
   const { access } = context
   const text = filters.text?.toLowerCase()
@@ -265,7 +319,7 @@ export function readableFilter(filter: MessageFilter, known: Iterable<string>, a
 }
 
 /** The filters as the tables take them: handles resolved to who they cover, mentions to the terms they match. */
-export function toMessageFilter(filters: ParsedFilters, context: { me: Me | null; actors: ActorsState; access: Access }): MessageFilter {
+export function toMessageFilter(filters: ParsedFilters, context: IdentityFilter): MessageFilter {
   const out: MessageFilter = {}
   const channel = filters.channel
   if (channel !== undefined)
@@ -345,7 +399,7 @@ export function eventView(event: BoardEvent, after: Message | undefined, actors:
     createdAt: iso(event.createdAt),
     payload: payloadView(event.payload as Record<string, unknown>, links ? readableLinks(links, reader) : undefined),
     ...(after ? { message: view(after, actors, reader) } : {}),
-    ...(actor ? { actor: { id: actor.id, ...actorView(actors, actor.id)! } } : {}),
+    ...(actor ? { actor: { id: actor.id, ...actorView(actors, actor.id, reader.identities)! } } : {}),
   } as BoardEventView
 }
 
@@ -385,6 +439,8 @@ export class FeedProjection {
   private readonly match: (message: Message | undefined) => boolean
   private readonly criteria: boolean
   private readonly all: boolean
+  private readonly options: FeedOptions
+  private readonly viewerMentions: ReturnType<typeof mentionFilter> | undefined
   private readonly access: Access
   /** Where each board message a view links to lives, for a reader that can't read every channel. */
   private readonly linked = new Map<number, string | undefined>()
@@ -393,7 +449,9 @@ export class FeedProjection {
     this.reads = options.reads
     this.actors = options.actors
     this.access = options.access
-    this.match = compileFilter(options.filters, { me: options.me, actors: options.actors, messages: this.messages, access: options.access })
+    this.options = options
+    this.match = compileFilter(options.filters, { ...options, messages: this.messages })
+    this.viewerMentions = options.viewer && options.identities ? mentionFilter('me', { ...options, me: options.viewer }) : undefined
     this.criteria = hasCriteria(options.filters)
     this.all = options.all
   }
@@ -432,9 +490,16 @@ export class FeedProjection {
     await this.loadLinked([...(after?.links ?? []), ...((event.payload as { links?: Link[] }).links ?? [])], event.index, signal)
     const reader: Reader = {
       access: this.access,
+      identities: this.options.identities,
       channelOf: (message) => this.messages.byId[message]?.channel ?? this.linked.get(message),
     }
-    return { index: event.index, view: eventView(event, after, this.actors, reader) }
+    const view = eventView(event, after, this.actors, reader)
+    if (view.type === 'message.posted' && this.viewerMentions && after) {
+      const viewer = this.options.viewer!.id
+      const writer = reader.identities?.person(after.by.actor)?.actor.id ?? after.by.actor
+      view.mentionsViewer = writer !== viewer && mentionsIn(after.text, this.viewerMentions)
+    }
+    return { index: event.index, view }
   }
 
   /** Where the messages `links` point to live; a message never moves, so any version says. */
@@ -469,16 +534,13 @@ function nextOrAbort<T>(
   })
 }
 
-export type FeedOptions = {
+export type FeedOptions = IdentityFilter & {
   session: BoardSession
   reads: BoardReads
   after: number | undefined
   filters: ParsedFilters
   all: boolean
-  me: Me | null
-  actors: ActorsState
-  /** What the subscriber may read; an open stream keeps what it had when it opened. */
-  access: Access
+  viewer?: Me | undefined
 }
 
 /** Where a feed starts: `after`, or the head when it's omitted or past it. */
@@ -503,7 +565,7 @@ export async function lastFeed(options: FeedOptions, last: number, signal: Abort
     const from = Math.max(1, to - PAGE + 1)
     const stretch = (await options.session.history({ gte: from, lte: to })) as BoardEvent[]
     // Each stretch is read as a feed that starts right before it would be.
-    const feed = new FeedProjection(options)
+    const feed = new FeedProjection({ ...options, viewer: undefined })
     await feed.preload(stretch, from - 1)
     const found: BoardEventView[] = []
     for (const event of stretch) {
@@ -537,7 +599,7 @@ async function asNow(options: FeedOptions, events: BoardEventView[], head: numbe
     if (id === null || !event.message) return [event]
     const current = now.get(id)
     if (!current || !options.access.readable(current.channel)) return []
-    const message = view(current, options.actors, reader)
+    const message = view(current, options.actors, { ...reader, identities: options.identities })
     if (byWords && (message.deleted || message.text !== event.message.text)) return []
     const payload: Record<string, unknown> = { ...(event.payload as Record<string, unknown>) }
     for (const key of CONTENT) {
