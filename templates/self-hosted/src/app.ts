@@ -58,13 +58,14 @@ export function createApp(options: AppOptions): (request: Request) => Promise<Re
   // CI jobs and pods: OIDC tokens for the board's URL from an issuer a grant names, with what that grant gives.
   const machines = oidcTokens(options.machines)
   const dropped = drops()
+  const triageChannel = options.sync?.triageChannel
   const team = board({
     backend: local(typeof options.dir === 'string' ? { dir: options.dir } : options.dir),
     url: options.url,
     basePath,
     authenticate: async (request) => (await people(request)) ?? (await machines(request)),
     sync: syncEntries(options.sync ?? {}, options.url, dropped, async (message) => (await team.thread(message)).message),
-    watch: { triage: triage(options.sync?.triageChannel) },
+    watch: triageChannel ? { triage: triage(triageChannel) } : {},
   })
 
   const serve = async (request: Request) => untilExpiry(request, await team.fetch(request))

@@ -78,8 +78,8 @@ const APPROVAL_EVENTS = ['mr.approval', 'mr.approved', 'mr.unapproved']
 const GITLAB_CI: ExternalAuthor = { id: 'gitlab:user:gitlab-ci', handle: 'gitlab-ci', name: 'GitLab CI', avatar: null, isBot: true }
 
 export function gitlabChannel(path: string): string {
-  const parts = path.split('/')
-  return `gitlab/${segment(parts.length > 2 ? parts[1]! : parts[0]!)}`
+  const projectPath = path.slice(path.indexOf('/') + 1)
+  return `gitlab/${projectPath.split('/').map(segment).join('/')}`
 }
 
 export const pipelineLabel = (project: number | string, iid: number | string) => `ci.${project}-${iid}.pipeline`

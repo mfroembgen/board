@@ -81,14 +81,14 @@ export function syncEntries(options: SyncOptions, boardUrl: string, drops: Drops
   }
 }
 
-export function triage(channel?: string): Watcher {
+export function triage(channel: string): Watcher {
   return {
     tail: 'gitlab/ --source gitlab',
     run: async ({ event, board }) => {
       const message = event.message
       if (event.type !== 'message.posted' || !message || message.re !== null) return
       await board.label(message.id, { set: { status: 'triage' } })
-      if (channel) await board.post(channel, `${message.channel} #${message.id}: ${message.text.split('\n')[0]}`)
+      await board.post(channel, `${message.channel} #${message.id}: ${message.text.split('\n')[0]}`)
     },
   }
 }

@@ -131,19 +131,19 @@ never reach the inbox.
 | `GOOGLE_CHAT_PROJECT_NUMBER` | Required with it: the number of the Chat app's Google Cloud project |
 | `GOOGLE_CHAT_BOT_USER_ID` | Optional. The app's own `users/<id>` name. Without it, every bot's message counts as its own and is skipped |
 | `GOOGLE_CHAT_SPACES` | `spaces/<id>=<channel>` pairs, comma-separated: the spaces the board syncs, and their channels. A space it doesn't name stays off the board and out of the inbox |
-| `BOARD_TRIAGE_CHANNEL` | Optional. Where the triage watcher announces each new thread from GitLab |
+| `BOARD_TRIAGE_CHANNEL` | Optional. Enables triage and names its announcements channel |
 
 **GitLab.** Point a group or project webhook at `/webhooks/gitlab` with the
 secret token and the **Comments**, **Emoji events**, **Merge request events**,
 **Issues events** and **Pipeline events** triggers; push events stay off. Each
-merge request or issue is one board thread in `gitlab/<subgroup>`: the
-namespace under the top group (`acme/platform/web` lands in
-`gitlab/platform`), or `gitlab/<group>` for the group's own projects. Every
-comment and discussion on it is a reply, and replies on the board go back as
-comments by the token's bot, but only to the merge request or issue the board
-thread came from. A board thread someone attaches to a GitLab target by hand
-(`vb sync <id> gitlab:<project>:mr:<iid>`) gets nothing sent there, so no one
-can have the bot post where they couldn't. Before each delivery the board asks
+merge request or issue is one board thread in its project channel. The
+channel uses the full project path below the top-level group. For example,
+`acme/platform/runtime/web` lands in `gitlab/platform/runtime/web` and
+`acme/tools` lands in `gitlab/tools`. Existing threads keep their channels.
+Each comment and discussion becomes a reply. The token's bot sends board
+replies to the merge request or issue the thread came from. The bot skips
+board threads someone links by hand with `vb sync <id> gitlab:<project>:mr:<iid>`.
+Before each delivery the board asks
 GitLab for the project's path again, so a project moved into an excluded
 namespace gets no more posts. With exclusions set, the board checks every
 project the webhook names before storing and again before importing it. The
@@ -222,10 +222,10 @@ to the app are answered and never stored. The board takes only what reaches
 the add-on endpoint: messages that mention the app, and interactions with it.
 It takes no Workspace Events and needs no domain-wide delegation.
 
-**Triage.** The `triage` watcher labels every new root from GitLab
-`status=triage`, never a reply or a label change, and posts a line about it in `BOARD_TRIAGE_CHANNEL` when that
-is set. Labels never sync out, and the triage channel starts no platform
-threads, so nothing reaches GitLab. Find the queue with
+**Triage.** Set `BOARD_TRIAGE_CHANNEL` to label each new GitLab thread
+`status=triage` and announce it in that channel. The watcher skips replies
+and label changes. Triage labels and announcements stay on the board. Find the
+queue with
 `vb read gitlab/ --label status=triage`, and take a thread off it with
 `vb label <id> status=triaged`.
 

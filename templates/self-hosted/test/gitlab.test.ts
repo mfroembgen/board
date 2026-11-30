@@ -11,6 +11,7 @@ import { asAda, board, channel, eventually, inbox, read, thread, until, URL_, ty
 const GITLAB_API = 'https://gitlab.test/api/v4'
 const SECRET = 'gitlab-webhook-secret'
 const MR_URL = 'https://gitlab.test/acme/platform/web/-/merge_requests'
+const PROJECT_CHANNEL = 'gitlab/platform/web'
 
 const projectOf = (id: number, path: string) => ({ id, name: path.split('/').pop(), path_with_namespace: path, web_url: `https://gitlab.test/${path}` })
 const person = (username: string) => ({ id: username.length, name: username, username, avatar_url: null })
@@ -188,17 +189,19 @@ function triggeredPipeline(upstreamPath: string) {
   }
 }
 
+const gitlabChannels = async (app: App) =>
+  (await read<{ channels: { path: string }[] }>(app, '/channels?prefix=gitlab/')).channels
+
 async function expectDrop(app: App, reason: string) {
   const metric = `board_sync_dropped_total{entry="gitlab",reason="${reason}"} 1\n`
   const counted = async () => (await (await app(new Request('https://board.test/metrics'))).text()).includes(metric)
-  await eventually(async () => (await counted()) || (await channel(app, 'gitlab/platform')).length > 0 || undefined)
+  await eventually(async () => (await counted()) || (await gitlabChannels(app)).length > 0 || undefined)
   assert.ok(await counted(), `expected GitLab drop reason ${reason}`)
-  assert.deepEqual(await channel(app, 'gitlab/platform'), [])
+  assert.deepEqual(await gitlabChannels(app), [])
 }
 
 const mergeRequestRoot = (app: App, iid = 7) =>
-  eventually(async () => (await channel(app, 'gitlab/platform')).find((message) => message.re === null && message.labels.mr === `acme/platform/web!${iid}`))
-const mirrored = ({ status: _triage, ...labels }: Record<string, string>) => labels
+  eventually(async () => (await channel(app, PROJECT_CHANNEL)).find((message) => message.re === null && message.labels.mr === `acme/platform/web!${iid}`))
 const repliesOf = (found: { replies: { text: string }[] }) => found.replies.map((reply) => reply.text)
 
 test('each sync entry is on only when its variables are given', async () => {
@@ -229,16 +232,35 @@ test('a GitLab event named like an object property is answered like any other un
   for (const event of ['constructor', 'toString', '__proto__']) assert.equal((await gitlabHook(app, event, mergeRequest('open'))).status, 200)
 })
 
-test('a GitLab comment with the webhook secret lands in its subgroup channel, one thread per merge request', async () => {
+test('a GitLab comment with the webhook secret lands in its project channel, one thread per merge request', async () => {
   const app = board({ gitlab: gitlabSync() })
   assert.equal((await gitlabHook(app, 'Note Hook', note(1001, 'd1', 'looks good'))).status, 200)
   assert.equal((await gitlabHook(app, 'Note Hook', note(1002, 'd2', 'one more thing'))).status, 200)
 
   const root = await mergeRequestRoot(app)
   assert.equal(root.text, `MR !7: Ship the export page\n${MR_URL}/7`)
-  assert.deepEqual(mirrored(root.labels), { mr: 'acme/platform/web!7', state: 'open', head: 'a1b2c3d4e5f6a7b8' })
   const found = await until(app, root.id, ({ replies }) => replies.length === 2)
+  assert.deepEqual(found.message.labels, { mr: 'acme/platform/web!7', state: 'open', head: 'a1b2c3d4e5f6a7b8' })
   assert.deepEqual(repliesOf(found).sort(), ['looks good', 'one more thing'])
+  assert.deepEqual((await read<{ channels: unknown[] }>(app, '/channels?prefix=triage')).channels, [])
+})
+
+test('GitLab places a merge request in its project path below the top-level group', async (t) => {
+  for (const [path, expected] of [
+    ['acme/Platform/Runtime.Tools/Web-App', 'gitlab/platform/runtime-tools/web-app'],
+    ['acme/tools', 'gitlab/tools'],
+  ] as const) {
+    await t.test(path, async () => {
+      api['/projects/42'] = projectOf(42, path)
+      setItem('/projects/42/merge_requests/7', { references: { full: `${path}!7` } })
+      const app = board({ gitlab: gitlabSync() })
+
+      assert.equal((await gitlabHook(app, 'Merge Request Hook', mergeRequest('open', { path }))).status, 200)
+      const created = await eventually(async () => (await gitlabChannels(app))[0])
+      assert.equal(created.path, expected)
+      assert.equal((await channel(app, expected))[0]?.labels.mr, `${path}!7`)
+    })
+  }
 })
 
 test('a GitLab webhook without the secret is refused and stores nothing', async () => {
@@ -340,14 +362,14 @@ test('a reply sent to GitLab runs no quick action, whichever line it puts one on
 })
 
 test('a new thread from GitLab is labelled for triage and announced', async () => {
-  const app = board({ gitlab: gitlabSync(), triageChannel: 'triage' })
+  const app = board({ ...syncFromEnv({ BOARD_TRIAGE_CHANNEL: 'triage' }), gitlab: gitlabSync() })
   const own = ((await (await asAda(app, 'POST', '/messages', { channel: 'gitlab/notes', text: 'written on the board' })).json()) as { message: { id: string } }).message
 
   await gitlabHook(app, 'Note Hook', note(1001, 'd1', 'looks good'))
-  const root = await eventually(async () => (await channel(app, 'gitlab/platform')).find((message) => message.re === null && message.labels.status))
+  const root = await eventually(async () => (await channel(app, PROJECT_CHANNEL)).find((message) => message.re === null && message.labels.status))
   assert.equal(root.labels.status, 'triage')
   const announced = await eventually(async () => (await channel(app, 'triage'))[0])
-  assert.equal(announced.text, `gitlab/platform #${root.id}: MR !7: Ship the export page`)
+  assert.equal(announced.text, `${PROJECT_CHANNEL} #${root.id}: MR !7: Ship the export page`)
   assert.equal((await channel(app, 'gitlab/notes')).find((message) => message.id === own.id)?.labels.status, undefined)
 })
 
@@ -358,7 +380,7 @@ test("a merge request's life is one thread: its state, title, approvals and merg
   await gitlabHook(app, 'Merge Request Hook', mergeRequest('open'))
   const root = await mergeRequestRoot(app)
   assert.equal(root.text, `MR !7: Ship the export page\n${MR_URL}/7`)
-  assert.deepEqual(mirrored(root.labels), { mr: 'acme/platform/web!7', state: 'draft', head: 'a1b2c3d4e5f6a7b8' })
+  assert.deepEqual(root.labels, { mr: 'acme/platform/web!7', state: 'draft', head: 'a1b2c3d4e5f6a7b8' })
 
   setItem(mr, { draft: false })
   await gitlabHook(app, 'Merge Request Hook', mergeRequest('update', { changes: { draft: { previous: true, current: false } } }))
@@ -442,7 +464,7 @@ test("a closed merge request's draft flag changing opens no thread", async () =>
   await mergeRequestRoot(app)
   await eventually(async () => ((await inbox(app, 'gitlab')).length === 2 ? true : undefined))
   await new Promise((resolve) => setTimeout(resolve, 300))
-  assert.equal((await channel(app, 'gitlab/platform')).filter((message) => message.re === null).length, 1)
+  assert.equal((await channel(app, PROJECT_CHANNEL)).filter((message) => message.re === null).length, 1)
 })
 
 test("a fork's pipeline lands on the target project's merge request when both projects are allowed", async () => {
@@ -484,7 +506,7 @@ test("an issue's opening, closing and reopening land in its thread", async () =>
   const app = board({ gitlab: gitlabSync() })
   const item = '/projects/42/issues/3'
   await gitlabHook(app, 'Issue Hook', issue('open'))
-  const root = await eventually(async () => (await channel(app, 'gitlab/platform')).find((message) => message.labels.issue === 'acme/platform/web#3'))
+  const root = await eventually(async () => (await channel(app, PROJECT_CHANNEL)).find((message) => message.labels.issue === 'acme/platform/web#3'))
   assert.equal(root.text, 'Issue #3: Export page is blank\nhttps://gitlab.test/acme/platform/web/-/issues/3')
   assert.equal(root.labels.state, 'open')
   setItem(item, { state: 'closed' })
@@ -500,7 +522,7 @@ test('an issue or merge request from before the sync gets its root from GitLab w
   const app = board({ gitlab: gitlabSync() })
   setItem('/projects/42/issues/3', { state: 'closed' })
   await gitlabHook(app, 'Issue Hook', issue('close', 'bo'))
-  const closed = await eventually(async () => (await channel(app, 'gitlab/platform')).find((message) => message.labels.issue === 'acme/platform/web#3'))
+  const closed = await eventually(async () => (await channel(app, PROJECT_CHANNEL)).find((message) => message.labels.issue === 'acme/platform/web#3'))
   assert.equal(closed.text, 'Issue #3: Export page is blank\nhttps://gitlab.test/acme/platform/web/-/issues/3')
   assert.equal(closed.labels.state, 'closed')
   assert.deepEqual(repliesOf(await until(app, closed.id, ({ replies }) => replies.length === 1)), ['closed by bo'])
@@ -526,7 +548,7 @@ test('a confidential issue stays off the board, even from an event sent before i
   await gitlabHook(app, 'Note Hook', note(1001, 'd1', 'looks good'))
   await mergeRequestRoot(app)
   await eventually(async () => (logged.filter((line) => line === '[board] gitlab dropped: confidential').length === 2 ? true : undefined))
-  assert.ok(!JSON.stringify(await channel(app, 'gitlab/platform')).includes('Layoffs'))
+  assert.ok(!JSON.stringify(await channel(app, PROJECT_CHANNEL)).includes('Layoffs'))
 })
 
 test('a comment that first brings an approved merge request with a failing head onto the board says both', async () => {
@@ -567,7 +589,7 @@ test('a webhook whose issue turns confidential, or whose project moves into an e
   api['/projects/42/issues/3'] = () => issueItem({ confidential: reads.issue++ > 0 })
   await gitlabHook(app, 'Note Hook', issueNote(1003, 'd3', 'see the plan'))
   await eventually(loggedSince(before, '[board] gitlab dropped: confidential'))
-  assert.deepEqual(await channel(app, 'gitlab/platform'), [])
+  assert.deepEqual(await channel(app, PROJECT_CHANNEL), [])
 })
 
 test('a comment whose issue turns confidential just before its root is made stays off the board, comment and all', async () => {
@@ -577,7 +599,7 @@ test('a comment whose issue turns confidential just before its root is made stay
   api['/projects/42/issues/3'] = () => issueItem(++reads.issue <= 2 ? {} : { confidential: true, title: 'Layoffs in the platform team' })
   await gitlabHook(app, 'Note Hook', issueNote(1003, 'd3', 'see the plan'))
   await eventually(async () => (logged.slice(start).includes('[board] gitlab dropped: confidential') ? true : undefined), 15000)
-  assert.deepEqual(await channel(app, 'gitlab/platform'), [])
+  assert.deepEqual(await channel(app, PROJECT_CHANNEL), [])
 })
 
 test('a queued emoji, or a fork pipeline whose fork moved, stays off the board once its project is excluded', async () => {
@@ -617,9 +639,9 @@ test('a queued merge request stays off the board if its source project moves int
 
   await eventually(async () => {
     if (logged.slice(start).includes('[board] gitlab dropped: excluded path acme/hiring')) return true
-    return (await channel(app, 'gitlab/platform')).length > 0 ? true : undefined
+    return (await channel(app, PROJECT_CHANNEL)).length > 0 ? true : undefined
   })
-  assert.deepEqual(await channel(app, 'gitlab/platform'), [])
+  assert.deepEqual(await channel(app, PROJECT_CHANNEL), [])
 })
 
 test('a pipeline naming an excluded upstream project is dropped before it enters the inbox', async () => {
@@ -667,7 +689,7 @@ for (const project of [
       await eventually(async () => reads > 2 || (await metrics()).includes(unreadable) || undefined, 15000)
       assert.ok(!(await metrics()).includes(unreadable), 'the inbox counted the 503 as a drop')
       assert.equal((await inbox(app, 'gitlab')).length, 1)
-      assert.deepEqual(await channel(app, 'gitlab/platform'), [])
+      assert.deepEqual(await channel(app, PROJECT_CHANNEL), [])
     } finally {
       retry.resolve(projectOf(project.id, project.path))
     }
@@ -690,7 +712,7 @@ test('a project that returns 404 after intake is counted as unreadable', async (
     const metrics = await (await app(new Request('https://board.test/metrics'))).text()
     return metrics.includes(metric) || undefined
   })
-  assert.deepEqual(await channel(app, 'gitlab/platform'), [])
+  assert.deepEqual(await channel(app, PROJECT_CHANNEL), [])
 })
 
 test('an unreadable queued target is counted and clears its inbox lane with exclusions unset', async () => {
@@ -743,7 +765,7 @@ test('an unreadable source fork does not block its target merge request with exc
 
   const response = await gitlabHook(app, 'Merge Request Hook', { ...hook, object_attributes })
   assert.equal(response.status, 200)
-  assert.equal((await mergeRequestRoot(app)).channel, 'gitlab/platform')
+  assert.equal((await mergeRequestRoot(app)).channel, PROJECT_CHANNEL)
 })
 
 test('a failed pipeline from a missing fork reaches the target merge request with exclusions unset', async () => {
@@ -771,7 +793,7 @@ function legacyInbox(t: TestContext) {
       return emit({ ...event, raw: pipeline ? { pipeline } : null })
     })
   const team = createBoard({ backend, url: URL_, basePath: new URL(URL_).pathname, sync: { gitlab: provider } })
-  const messages = async () => (await team.channel('gitlab/platform').messages()).messages
+  const messages = async () => (await team.channel(PROJECT_CHANNEL).messages()).messages
   return { team, messages, metrics: dropped.metrics }
 }
 
