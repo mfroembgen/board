@@ -47,6 +47,8 @@ export type SyncHost = {
 
 type SyncMessage = MessageView & { [syncMessagePolicy]?: Pick<Message, 'linkedMentions'> }
 
+const canLinkMentions = (message: SyncMessage) => message[syncMessagePolicy]?.linkedMentions === true
+
 /**
  * The actors sync renders with: who each is, and who this sync is on its board (`principal`), whose
  * platform users it may mention natively. Null when the board didn't say.
@@ -260,8 +262,13 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
   }
 
   /** The actors sync renders with, as the board has them now. */
-  async function actorsNow(): Promise<Actors> {
-    const [{ actors }, me, identities] = await Promise.all([call('actors', {}), principalNow().catch(() => null), host().identities?.()])
+  async function actorsNow(linkedMentions: boolean): Promise<Actors> {
+    const resolve = linkedMentions ? host().identities : undefined
+    const [{ actors }, me, identities] = await Promise.all([
+      call('actors', {}),
+      principalNow().catch(() => null),
+      resolve ? Promise.resolve().then(resolve).catch(() => undefined) : undefined,
+    ])
     const state: Actors = { byId: Object.create(null) as Actors['byId'], principal: me, identities }
     for (const actor of actors)
       state.byId[actor.id] = {
@@ -877,7 +884,7 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
 
   /** A board message as markdown for a platform, which converts it to its own format: by `renderer`, or the provider's own. */
   async function render(key: string, target: string, message: SyncMessage, directory: Actors, renderer?: Renderer): Promise<{ markdown: string; as?: ProviderSender; deployments?: VercelDeployment[] }> {
-    const actors = message[syncMessagePolicy]?.linkedMentions ? directory : { ...directory, identities: undefined }
+    const actors = canLinkMentions(message) ? directory : { ...directory, identities: undefined }
     const source = actors.byId[message.by.actor]
     const actor = source ? displayActor(source, source.id, actors.identities) : undefined
     // Whose word it is: the principal an actor with a profile writes for, and the platform of the
@@ -1119,7 +1126,7 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
    * waits for its root; every reply is tried, and the first failure is thrown.
    */
   async function backfill(synced: SyncThreadView, root: MessageView, replies: MessageView[], target: string, failures: Failure[], renderer?: Renderer) {
-    const actors = await actorsNow()
+    const actors = await actorsNow(canLinkMentions(root) || replies.some(canLinkMentions))
     const copies = await copiesOf([root.id, ...replies.map((reply) => reply.id)])
     const rootFailed = (error: unknown) => {
       failures.push({ id: root.id, target, error })
@@ -1196,7 +1203,7 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
     if (thread[0]?.id !== synced.root || thread[0].noSync) return
     const message = thread.find((found) => found.id === event.message!.id)
     if (!message || message.deleted) return
-    const actors = await actorsNow()
+    const actors = await actorsNow(canLinkMentions(message))
     const failures: Failure[] = []
     for (const target of synced.targets) {
       const externalThread = synced.external[target]
@@ -1222,7 +1229,7 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
     // has since changed or deleted: their later edit or delete is on its way too.
     const message = event.type === 'message.edited' ? await messageOf(event.payload.id) : (event.message ?? (await messageOf(event.payload.id)))
     if (!message || (event.type === 'message.edited' && message.deleted)) return
-    const actors = await actorsNow()
+    const actors = await actorsNow(event.type === 'message.edited' && canLinkMentions(message))
     for (const [target, copy] of Object.entries(copies)) {
       if (!(await ours(target)) || (event.payload.from !== null && keyOf(target) === event.payload.from)) continue
       try {
@@ -1257,7 +1264,7 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
     // with the labels just after this change against just before it: a later change delivers its own.
     const current = await messageOf(id)
     if (!current || current.deleted) return
-    const actors = await actorsNow()
+    const actors = await actorsNow(canLinkMentions(current))
     const message = { ...current, labels: after.labels }
     const previous = { ...current, labels: event.before?.labels ?? {} }
     for (const [target, copy] of Object.entries(copies)) {

@@ -350,6 +350,7 @@ async function commitPost(
       payload: { thread, target, kind, cause, by: identity.author },
     })),
   )
+  const linkedMentions = ctx.identities && (input.mentionAccess ?? identity.principal.access).readsAll
   const events: Events = [
     ...(seen ? [seen] : []),
     ...metBy(input.introduces, actors, identity.actor.id),
@@ -372,7 +373,7 @@ async function commitPost(
         ...(input.schedule ? { schedule: input.schedule } : {}),
         ...(identity.principal.access.readable(channel!) ? {} : { blind: true as const }),
         ...(input.importedBy !== undefined ? { importedBy: input.importedBy } : {}),
-        ...(ctx.identities && (input.mentionAccess ?? identity.principal.access).readsAll ? { linkedMentions: true as const } : {}),
+        ...(linkedMentions ? { linkedMentions: true as const } : {}),
         ...(input.introduces !== undefined ? { mentionedActors: input.introduces.map(({ id }) => id) } : {}),
       },
     },

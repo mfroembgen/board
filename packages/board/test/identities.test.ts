@@ -15,8 +15,13 @@ it('projects old imports and routes exact mentions without granting ownership', 
   const alias = 'slack:user:U_ADA'
   const platform = fakePlatform('slack')
   let snapshot = new IdentitySnapshot([])
+  let unavailable = false
   const launch = (linked: boolean) => {
-    const backend = local({ dir, ...(linked ? { identities: () => snapshot } : {}) })
+    const identities = () => {
+      if (unavailable) throw new Error('directory unavailable')
+      return snapshot
+    }
+    const backend = local({ dir, ...(linked ? { identities } : {}) })
     const team = board({
       backend,
       url: BOARD_URL,
@@ -62,6 +67,7 @@ it('projects old imports and routes exact mentions without granting ownership', 
     const posted = await pat('POST', '/messages', { re: linked.id, text: 'thanks @was-ada' })
     expect(posted.body.message.text).toBe(`thanks @[${id}]`)
     await vi.waitFor(() => expect(platform.posts.some((post) => post.text.includes('<@U_ADA>'))).toBe(true))
+    unavailable = true
     const restricted = await scoped('POST', '/messages', { re: linked.id, text: `scoped @[${id}]` })
     expect(restricted.status).toBe(201)
     await vi.waitFor(() => expect(platform.posts.find((post) => post.text.includes('scoped '))).toBeDefined())
@@ -69,6 +75,7 @@ it('projects old imports and routes exact mentions without granting ownership', 
     expect((await scoped('POST', `/messages/${posted.body.message.id}/edit`, { text: `limited edit @[${id}]` })).status).toBe(200)
     await vi.waitFor(() => expect(platform.edits.find((edit) => edit.text.includes('limited edit '))).toBeDefined())
     expect(platform.edits.find((edit) => edit.text.includes('limited edit '))?.text).not.toContain('<@U_ADA>')
+    unavailable = false
     const exact = await pat('POST', '/messages', { channel: 'public', text: `see @[${alias}]`, noSync: true })
     const self = await ada('POST', '/messages', { channel: 'public', text: `self @[${id}]`, noSync: true })
     const page = await ada('GET', '/events?after=0&mentions=me')
