@@ -128,3 +128,30 @@ describe('completing a draft mention', () => {
     expect(mentionChoices(actors, 'ada', ['gitlab:user:20']).map(({ id }) => id)).toEqual([ADA, 'gitlab:user:20', `${ADA}+review`])
   })
 })
+
+it.each([
+  '    @ada', '\t@ada', '>     @ada', '```ts\n@ada', '> ~~~ts\n> @ada',
+  '> > ```ts\n> > @ada', '``@ada', '~~~\n@code\n~~~ @ada',
+])('keeps completion closed in %s', (text) => {
+  expect(mentionQuery(text, text.length, text.length)).toBeNull()
+})
+
+it.each(['.', ',', ': ', '  now', ')', '\nnext'])('keeps %j after a completed handle', (suffix) => {
+  const text = `Ask @ada${suffix}`
+  const { start, end } = mentionQuery(text, 7, 7)!
+  expect(text.slice(0, start) + `@[${ADA}]` + text.slice(end)).toBe(`Ask @[${ADA}]${suffix}`)
+})
+
+it('opens completion after quoted fenced code', () => {
+  const text = '> ~~~ts\n> @code\n> ~~~\n> @ada'
+  expect(mentionQuery(text, text.length, text.length)?.text).toBe('ada')
+})
+
+it('keeps the projected message author when the feed has the source actor', () => {
+  const actor = 'gitlab:user:12'
+  const raw = { kind: 'external' as const, handle: 'old-name', name: 'Old Name', avatar: null }
+  const author = { ...raw, handle: 'ada', name: 'Ada Rivera', canonicalId: ADA }
+  const projected = message(1, 'hello', { by: { actor, principal: actor, profile: null }, author })
+  const state = store.merge({ ...store.initialState, actors: { [actor]: raw } }, [projected])
+  expect(store.shown(state, projected.id)?.author).toEqual(author)
+})

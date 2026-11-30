@@ -124,7 +124,7 @@ export function Composer(props: {
   function pick(actor: ActorDirectoryEntry) {
     const el = area.current
     if (!el || !query) return
-    const token = `@[${actor.id}] `
+    const token = `@[${actor.id}]`
     if (el.value.length - (query.end - query.start) + token.length > el.maxLength) return
     const caret = query.start + token.length
     insert(el, query.start, query.end, token, [caret, caret])

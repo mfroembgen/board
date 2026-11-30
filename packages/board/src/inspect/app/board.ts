@@ -9,6 +9,7 @@ import { board, BoardError, type Attachment, type EventsState, type ExplainPrinc
 // your credentials behind a proxy at /board, and `http()` is how a handle in the page reaches it.
 // Everything under that line reads as it would in your app: plain `team.*` calls.
 import { http } from '../../backend-http/index.default.ts'
+import { extractMentions } from '../../contract/mentions.ts'
 import { everyChannel } from '../../client/channels.ts'
 import { toast } from './chrome.ts'
 import { listing } from './listing.ts'
@@ -233,6 +234,32 @@ export function mentionActors(): Promise<ActorDirectoryEntry[]> {
     if (directory?.actors === actors) directory = undefined
   })
   return actors
+}
+
+let labels: { handle: typeof team; at: Map<string, number>; pending: Set<string> } | undefined
+
+export function loadMentionLabels(text: string) {
+  if (!text.includes('@[')) return
+  const handle = team
+  if (labels?.handle !== handle) labels = { handle, at: new Map(), pending: new Set() }
+  const { at, pending } = labels
+  const now = Date.now()
+  const scheduled = pending.size > 0
+  for (const token of extractMentions(text)) {
+    if (token.kind !== 'actor' || !token.actor.includes(':') || token.actor.length > 300
+        || now - (at.get(token.actor) ?? 0) < ACTORS_TTL_MS) continue
+    at.set(token.actor, now)
+    pending.add(token.actor)
+  }
+  if (scheduled || pending.size === 0) return
+  queueMicrotask(() => {
+    const id = [...pending]
+    pending.clear()
+    void handle.actors({ id }).then((actors) => {
+      if (handle === team && actors.length)
+        set((s) => ({ ...s, actors: { ...s.actors, ...Object.fromEntries(actors.map((actor) => [actor.id, actor])) } }))
+    }, () => { for (const actor of id) at.delete(actor) })
+  })
 }
 
 const live = new Set<(event: BoardEventView) => void>()

@@ -81,6 +81,7 @@ const COMPONENTS = {
  * code, links. Raw HTML is dropped. Right-clicking it gives the browser's menu.
  */
 export const Text = memo(function Text({ text, edited = false, names = NO_NAMES }: { text: string; edited?: boolean; names?: Record<string, string> }) {
+  useEffect(() => board.loadMentionLabels(text), [text])
   const plugins = useMemo(() => [remarkGfm, remarkBreaks, remarkMentions(names)], [names])
   return (
     <div className="text" {...nativeMenu}>

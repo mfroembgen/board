@@ -319,7 +319,8 @@ export function applyEvent(state: State, event: BoardEventView): State {
   }
   if (event.type === 'actor.seen') {
     const { actor, kind, handle, name, avatar, via, platform } = event.payload
-    next = { ...next, actors: { ...next.actors, [actor]: { kind: kind === 'profile' ? 'agent' : kind, handle, name, avatar, ...(via ? { via } : {}), ...(platform ? { platform } : {}) } } }
+    const shown = event.actor ?? { kind: kind === 'profile' ? 'agent' : kind, handle, name, avatar, ...(via ? { via } : {}), ...(platform ? { platform } : {}) }
+    next = { ...next, actors: { ...next.actors, [actor]: shown } }
   }
   // The stream comes in order, so the last event's cursor is where to resume.
   return { ...next, cursor: event.cursor }
@@ -343,6 +344,7 @@ export function shown(state: State, id: string, now = new Date().toISOString()):
   if (!message) return undefined
   let out = message
   for (const { op } of state.ops[id] ?? []) out = apply(out, op, state.me?.actor ?? '', now)
+  if (out.author?.canonicalId) return out
   const actor = state.actors[message.by.actor]
   // Who it acts through, and its platform, stay as the board showed them when what it records now doesn't say.
   const via = actor?.via ?? out.author?.via
