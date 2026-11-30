@@ -16,10 +16,10 @@ export const ada = await new SignJWT({ sub: 'user_ada' })
   .setExpirationTime('1h')
   .sign(people.privateKey)
 
-export function board(sync: SyncOptions) {
+export function board(sync: SyncOptions, dir: string | { memory: true } = { memory: true }) {
   return createApp({
     url: URL_,
-    dir: { memory: true },
+    dir,
     people: {
       issuer: AUTHKIT,
       domain: 'example.com',
@@ -31,7 +31,7 @@ export function board(sync: SyncOptions) {
 }
 
 export type App = ReturnType<typeof board>
-export type Message = { id: string; re: string | null; channel: string; text: string; labels: Record<string, string> }
+export type Message = { id: string; re: string | null; channel: string; text: string; labels: Record<string, string>; reactions?: Record<string, string[]> }
 export type Thread = { message: Message; replies: Message[] }
 
 export const asAda = (app: App, method: string, path: string, body?: unknown) =>
@@ -61,8 +61,8 @@ export async function eventually<T>(check: () => Promise<T | undefined>, timeout
   }
 }
 
-export const until = (app: App, id: string, done: (found: Thread) => boolean) =>
+export const until = (app: App, id: string, done: (found: Thread) => boolean, timeout?: number) =>
   eventually(async () => {
     const found = await thread(app, id)
     return done(found) ? found : undefined
-  })
+  }, timeout)
