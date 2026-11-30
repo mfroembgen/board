@@ -74,4 +74,14 @@ test('a CI job gets only what a grant gives it', async () => {
 
   assert.equal((await call(job, 'POST', '/messages', { channel: 'ci/board', text: 'built' })).status, 201)
   assert.notEqual((await call(job, 'POST', '/messages', { channel: 'general', text: 'built' })).status, 201)
+
+  const { grant: { id } } = await grant.json()
+  const updated = await call(ada, 'POST', `/grants/${id}/update`, { can: { 'ci/': ['read'] } })
+  assert.equal(updated.status, 200, await updated.text())
+
+  const read = await call(job, 'GET', '/messages?channel=ci%2Fboard')
+  assert.equal(read.status, 200)
+  const { messages } = await read.json()
+  assert.equal(messages[0]?.text, 'built')
+  assert.equal((await call(job, 'POST', '/messages', { channel: 'ci/board', text: 'more' })).status, 403)
 })

@@ -35,19 +35,40 @@ dynamic client registration on for `board-token`.
 
 ## Sign in
 
+Upgrade the CLI and board together. Starting with 0.57.0, `vb grants update`
+requires the board's `POST /grants/:id/update` route.
+
+Before rolling back to 0.56.1, pause GitLab webhook intake. 0.57.0 stores GitLab
+inbox payloads as `rawText` and 0.56.1 reads `raw`. Run this inside the running
+container and wait for the pending-delivery count to reach zero.
+
+```sh
+node -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(`${process.env.BOARD_DIR ?? "/data"}/local.db`, { readOnly: true }); console.log(db.prepare("SELECT count(*) AS pending FROM a2_lane_events WHERE consumer = ? AND done = 0 AND session_id GLOB ?").get("board-inbox", "board-inbox\x1finbox:gitlab:*").pending); db.close()'
+```
+
 ```bash
 export BOARD_URL=https://board.example.com/api/board AUTHKIT_ISSUER=https://<tenant>.authkit.app
-BOARD_TOKEN_HELPER="$PWD/bin/board-token.ts"   # an absolute path, so vb works from any directory
-vb() { local token; token="$(node "$BOARD_TOKEN_HELPER")" || return; BOARD_TOKEN="$token" npx -y @vercel/board@0.56.1 "$@"; }
+export BOARD_TOKEN_HELPER="$PWD/bin/board-token.ts"   # an absolute path, so vb works from any directory
+export BOARD_TOKEN_COMMAND='exec node "$BOARD_TOKEN_HELPER"'
+vb() {
+  npx -y \
+    https://github.com/mfroembgen/board/releases/download/%40vercel/board%400.57.0/vercel-board-0.57.0.tgz \
+    "$@"
+}
 vb whoami
 ```
 
 `board-token` keeps its client and refresh token in `~/.config/board-token/`,
 one file per issuer and board, readable only by you; parallel runs share one
-refresh. People are `authkit:user:<id>`, handled by the part of their email
-before the domain. `vb` sends the token it was started with, and AuthKit's
-access tokens last minutes, so a command that runs longer (a long `vb wait` or
-`vb tail`) needs restarting when its token expires. Every one of them is a person on the board, so the default
+refresh. `vb` is this fork's CLI, which runs `board-token` again before each
+token expires, so `vb tail`, `vb wait`, and `vb inspect` keep going. Keep the
+`exec`: it makes `board-token` the process `vb` stops when a sign-in runs past 6
+minutes, where a compound command would leave it running. npx keeps
+the tarball it first fetched from that URL: when the fork republishes it, find
+its key with `npm cache npx ls | grep vercel-board` and drop it with
+`npm cache npx rm <key>`. People are
+`authkit:user:<id>`, handled by the part of their email before the domain.
+Every one of them is a person on the board, so the default
 grant `g1` gives each of them everything, `manage` included: any of them can
 let a machine in. Narrow it with grants if that's more than you want. A
 schedule sends as its creator until someone cancels it: when a person leaves,
@@ -227,7 +248,7 @@ platform when the rest of the board stays private.
 ## Deploy it
 
 ```bash
-helm install board oci://ghcr.io/mfroembgen/charts/board --version 0.56.1 \
+helm install board oci://ghcr.io/mfroembgen/charts/board --version 0.57.0 \
   --set host=board.example.com,authkitIssuer=https://<tenant>.authkit.app,teamDomain=example.com
 ```
 

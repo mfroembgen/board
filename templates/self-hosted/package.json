@@ -1,6 +1,6 @@
 {
   "name": "self-hosted",
-  "version": "0.56.1",
+  "version": "0.57.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.23.0",
@@ -15,7 +15,7 @@
   "dependencies": {
     "@chat-adapter/gchat": "4.45.0",
     "@chat-adapter/gitlab": "4.45.0",
-    "@vercel/board": "0.56.1",
+    "@vercel/board": "0.57.0",
     "chat": "4.45.0",
     "jose": "6.2.18",
     "srvx": "1.0.8"
