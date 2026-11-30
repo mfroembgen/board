@@ -33,18 +33,31 @@ pnpm typecheck && pnpm test
 In AuthKit, register `BOARD_PUBLIC_URL` as a resource indicator, and keep
 dynamic client registration on for `board-token`.
 
+The board process needs write access to `BOARD_DIR`. The Docker image and
+Helm chart run as UID 1000. With GitLab sync enabled, the board creates and owns
+`$BOARD_DIR/gitlab-inbox/` with mode 0700 and keeps its SQLite files at 0600.
+
 ## Sign in
 
 Upgrade the CLI and board together. Starting with 0.57.0, `vb grants update`
 requires the board's `POST /grants/:id/update` route.
 
-Before rolling back to 0.56.1, pause GitLab webhook intake. 0.57.0 stores GitLab
-inbox payloads as `rawText` and 0.56.1 reads `raw`. Run this inside the running
-container and wait for the pending-delivery count to reach zero.
+Before upgrading an image that uses Board's GitLab inbox or switching to any
+image without the private GitLab inbox worker, including the preceding 0.57.0
+image, pause GitLab webhook intake. Run these commands in the current container
+and wait for both counts to reach zero, in this order.
 
 ```sh
-node -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(`${process.env.BOARD_DIR ?? "/data"}/local.db`, { readOnly: true }); console.log(db.prepare("SELECT count(*) AS pending FROM a2_lane_events WHERE consumer = ? AND done = 0 AND session_id GLOB ?").get("board-inbox", "board-inbox\x1finbox:gitlab:*").pending); db.close()'
+node -e 'const { existsSync } = require("node:fs"); const { DatabaseSync } = require("node:sqlite"); const path = `${process.env.BOARD_DIR ?? "/data"}/gitlab-inbox/gitlab-inbox.db`; if (!existsSync(path)) { console.log(0); process.exit(0); } const db = new DatabaseSync(path, { readOnly: true }); console.log(db.prepare("SELECT count(*) AS pending FROM deliveries").get().pending); db.close()'
+node -e 'const { existsSync } = require("node:fs"); const { DatabaseSync } = require("node:sqlite"); const path = `${process.env.BOARD_DIR ?? "/data"}/local.db`; if (!existsSync(path)) { console.log(0); process.exit(0); } const db = new DatabaseSync(path, { readOnly: true }); console.log(db.prepare("SELECT count(*) AS pending FROM a2_lane_events WHERE consumer = ? AND done = 0 AND session_id GLOB ?").get("board-inbox", "board-inbox\x1finbox:gitlab:*").pending); db.close()'
 ```
+
+0.57.0 stores Board inbox payloads as `rawText` and 0.56.1 reads `raw`.
+The current importer counts deliveries left in the old Board inbox as
+`legacy_unverified`. If the old worker cannot drain them, identify the
+affected deliveries in GitLab before switching, then resend them. For a
+prerelease image that used `$BOARD_DIR/gitlab-inbox.db`, use that path for
+the private inbox count before switching.
 
 ```bash
 export BOARD_URL=https://board.example.com/api/board AUTHKIT_ISSUER=https://<tenant>.authkit.app
@@ -116,16 +129,15 @@ one.
 Each entry runs when its secret variables are set, and stays off otherwise.
 Some but not all of an entry's variables fail the start, so a typo shows at
 once. Each platform's webhook is `https://<host>/api/board/webhooks/<entry>`.
-The board checks every request before it stores anything, and stores each event
-without the platform's payload, so pipeline variables and Chat's credentials
-never reach the inbox.
+The board authenticates each request before storing it. For Google Chat, the
+board inbox keeps normalized events and omits Chat credentials.
 
 | Variable | What it is |
 | --- | --- |
 | `GITLAB_TOKEN` | A group or project access token with the `api` scope and the Reporter role. Its bot writes the board's replies as comments |
 | `GITLAB_WEBHOOK_SECRET` | The secret token of the GitLab webhook. GitLab sends it in `X-Gitlab-Token` |
 | `GITLAB_API_URL` | Required with them: `https://gitlab.example.com/api/v4` |
-| `GITLAB_BOT_USER_ID` | Optional. The token's bot user ID. The board asks `GET /user` without it |
+| `GITLAB_BOT_USER_ID` | Recommended. Set the token's numeric bot user ID to skip the `GET /user` lookup |
 | `GITLAB_EXCLUDE` | Optional. Comma-separated namespace paths, such as `acme/hiring`, compared case-insensitively. The board drops events that name excluded projects, including merge request source and target projects and upstream pipeline projects. It also skips posts to merge requests or issues in these namespaces |
 | `GOOGLE_CHAT_CREDENTIALS` | The Chat app's service account key, as JSON |
 | `GOOGLE_CHAT_PROJECT_NUMBER` | Required with it: the number of the Chat app's Google Cloud project |
@@ -133,10 +145,11 @@ never reach the inbox.
 | `GOOGLE_CHAT_SPACES` | `spaces/<id>=<channel>` pairs, comma-separated: the spaces the board syncs, and their channels. A space it doesn't name stays off the board and out of the inbox |
 | `BOARD_TRIAGE_CHANNEL` | Optional. Where the triage watcher announces each new thread from GitLab |
 
-**GitLab.** Point a group or project webhook at `/webhooks/gitlab` with the
-secret token and the **Comments**, **Emoji events**, **Merge request events**,
-**Issues events** and **Pipeline events** triggers; push events stay off. Each
-merge request or issue is one board thread in `gitlab/<subgroup>`: the
+**GitLab.** Point a group or project webhook at
+`https://<host>/api/board/webhooks/gitlab` with the secret token. Enable the
+**Comments**, **Emoji events**, **Merge request events**, **Issues events**
+and **Pipeline events** triggers. Leave push events off. Each merge request
+or issue is one board thread in `gitlab/<subgroup>`: the
 namespace under the top group (`acme/platform/web` lands in
 `gitlab/platform`), or `gitlab/<group>` for the group's own projects. Every
 comment and discussion on it is a reply, and replies on the board go back as
@@ -145,21 +158,39 @@ thread came from. A board thread someone attaches to a GitLab target by hand
 (`vb sync <id> gitlab:<project>:mr:<iid>`) gets nothing sent there, so no one
 can have the bot post where they couldn't. Before each delivery the board asks
 GitLab for the project's path again, so a project moved into an excluded
-namespace gets no more posts. With exclusions set, the board checks every
-project the webhook names before storing and again before importing it. The
-board drops queued deliveries without recorded project IDs, logs
-`[board] gitlab dropped: legacy unverified`, and increments
-`board_sync_dropped_total{entry="gitlab",reason="legacy_unverified"}`.
+namespace gets no more posts.
 
-The board answers HTTP 200 whether an authenticated webhook passes or fails
-the intake checks. Any exclusion or confidentiality lookup failure, including
-a transient one, causes a counted drop before the board stores the delivery.
-GitLab does not automatically retry webhook deliveries and can disable a hook
-after repeated failures. To resend a delivery, open [Recent events](https://docs.gitlab.com/user/project/integrations/webhooks/#inspect-request-and-response-details)
+The webhook checks `X-Gitlab-Token` before reading the request body and commits
+the full webhook payload to the private GitLab inbox on the board's data volume.
+The inbox holds pipeline variables and project paths until the worker finishes
+the board write or drops the delivery. Volume backups can contain these payloads.
+It returns HTTP 200 after the commit, HTTP 413 above 1 MiB, HTTP 503 when
+admitting the delivery would exceed the 16 MiB queue limit, and HTTP 500 if
+the write fails. The webhook path makes no GitLab API calls.
+
+The worker starts with any pending deliveries on disk. On each attempt it
+resolves bot identity when needed and checks the current project, issue,
+merge request, and note before writing directly to the board. It imports the
+current note body from GitLab. When exclusions are set it checks every named
+project, including the source and target of a merge request and the upstream
+project of a pipeline. Exclusions match current paths and paths named in the
+webhook. Unresolvable project references, HTTP 403 and 404, excluded namespaces,
+and confidential items count as drops. A reaction whose comment is missing
+counts as `missing_target`. Resending it after the comment arrives applies it.
+
+GitLab lookups have ten seconds per attempt, including response bodies.
+Timeouts, network failures, and server errors retry in arrival order with
+backoff. The worker deletes a delivery after ten failed attempts and counts
+`retry_exhausted`. On a retry, completed event keys skip work already applied.
+For an existing root update, the importer writes the title first, then sets
+and removes labels in a single label write.
+
+GitLab does not reliably retry webhooks and can disable a hook after repeated
+failures. A timeout can leave a delivery accepted, so expect duplicates when
+resending. If a delivery fails, open [Recent events](https://docs.gitlab.com/user/project/integrations/webhooks/#inspect-request-and-response-details)
 in the webhook settings, select **View details**, and choose **Resend Request**.
-The inbox retries transient GitLab lookup failures after intake and counts
-HTTP 403 and 404 drops as `unreadable_project` or `unreadable_item`.
-The board keeps no path. GitLab runs a quick action (`/close`, `/approve`)
+
+GitLab runs a quick action (`/close`, `/approve`)
 from any comment line that starts with one, as the bot, so the board escapes
 every line whose first character past its spaces is `/` as `\/`: GitLab shows
 it as written and runs nothing. In a code block the backslash shows. A thread's whole life comes along, as the GitHub
@@ -195,16 +226,12 @@ edits, draft changes, new commits, approval removals, and pipeline events
 can create roots when the webhook says the item is open. A lifecycle root is
 attributed to the actor or to GitLab CI for a pipeline. The mirror owns
 `state`, `head`, `review`, and `ci.*` on those roots.
-The adapter passes new public comments and their emoji. Comment edits and
-deletes, system notes, and internal and confidential notes stay on GitLab. Point the webhook
-at no confidential issue events. Before it stores any webhook about an issue,
-a comment or an emoji on one included, and again before it brings an issue's
-event or comment onto the board, the board reads the issue and drops it while
-it is confidential, and an import whose root lookup finds it confidential
-fails and is dropped on its retry, so one sent before it became confidential
-can't bring it onto the board; what the board mirrored before stays as it was.
-The project checks run for every event a webhook brings, emoji included, and
-for a fork's pipeline cover the fork as well as the target.
+The adapter passes new public merge request and issue comments and emoji
+reactions on those comments. Reactions on the merge request itself or on
+standalone commit notes stay on GitLab, as do comment edits and deletes, system
+notes, and internal and confidential notes. Leave confidential issue events
+unchecked in the webhook settings. A confidentiality change leaves previously
+mirrored content as it was.
 
 **Google Chat.** The adapter reads Google Workspace add-on events, so build the
 Chat app as an add-on with the HTTP endpoint
@@ -235,7 +262,9 @@ excluded path, never the payload: `[board] gitlab dropped: excluded path
 acme/hiring`. At start, the board logs what each entry excludes. `GET /metrics`
 counts them by entry and reason in `board_sync_dropped_total`, with
 `board_sync_excluded_paths` for how many paths each entry excludes, so a change
-that switches an exclusion off shows as a drop to 0.
+that switches an exclusion off shows as a drop to 0. The
+`board_sync_gitlab_inbox_oldest_age_seconds` gauge shows how long the oldest
+accepted delivery has been waiting. It reads zero when the inbox is empty.
 
 In the chart, `sync.gitlab.secretName` and `sync.gchat.secretName` name the
 Secrets whose keys become those variables, and each is optional, so the board

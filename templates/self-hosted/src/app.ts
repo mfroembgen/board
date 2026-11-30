@@ -1,5 +1,5 @@
 // A self-hosted board: @vercel/board on a disk of its own, for people (AuthKit) and machines (OIDC grants).
-import { board } from '@vercel/board'
+import { board, type Board } from '@vercel/board'
 import { oidcTokens, type OidcTokensOptions } from '@vercel/board/access'
 import { local } from '@vercel/board/backend-local'
 import { decodeJwt } from 'jose'
@@ -58,12 +58,25 @@ export function createApp(options: AppOptions): (request: Request) => Promise<Re
   // CI jobs and pods: OIDC tokens for the board's URL from an issuer a grant names, with what that grant gives.
   const machines = oidcTokens(options.machines)
   const dropped = drops()
-  const team = board({
-    backend: local(typeof options.dir === 'string' ? { dir: options.dir } : options.dir),
+  const backend = local(typeof options.dir === 'string' ? { dir: options.dir } : options.dir)
+  const bind = backend.bind.bind(backend)
+  let receive: Parameters<typeof bind>[0]['receive']
+  backend.bind = (binding) => {
+    receive = binding.receive
+    bind(binding)
+  }
+  const team: Board = board({
+    backend,
     url: options.url,
     basePath,
     authenticate: async (request) => (await people(request)) ?? (await machines(request)),
-    sync: syncEntries(options.sync ?? {}, options.url, dropped, async (message) => (await team.thread(message)).message),
+    sync: syncEntries(options.sync ?? {}, dropped, {
+      url: options.url,
+      dir: options.dir,
+      receive: (...args) => receive(...args),
+      hasThread: async (thread) => (await team.syncFind({ thread })).thread !== null,
+      threadRoot: async (message) => (await team.thread(message)).message,
+    }),
     watch: { triage: triage(options.sync?.triageChannel) },
   })
 
