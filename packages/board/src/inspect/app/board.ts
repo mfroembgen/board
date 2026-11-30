@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import type { BoardEventView, Explanation, GrantInput, GrantWriteOptions, InboxEntry, Me, MessageView, SchemaInput, SyncedView, TaskView } from '../../api/routes.ts'
+import type { ActorDirectoryEntry, BoardEventView, Explanation, GrantInput, GrantWriteOptions, InboxEntry, Me, MessageView, SchemaInput, SyncedView, TaskView } from '../../api/routes.ts'
 // `@vercel/board/access`, in an app of yours.
 import { compileAccess } from '../../server/access.ts'
 import { board, BoardError, type Attachment, type EventsState, type ExplainPrincipal, type PostOptions, type ScheduleTiming } from '../../server/index.default.ts'
@@ -207,7 +207,10 @@ export async function boot() {
     (feed) => set((s) => ({ ...s, live: feed === 'live' ? 'live' : 'reconnecting' })),
   ).catch((error) => toast(`live updates stopped: ${said(error)}`))
   // Who's who, for the names of a task's owner and holder; and the open tasks, for their count.
-  void team.actors().then((actors) => set((s) => ({ ...s, actors: { ...Object.fromEntries(actors.map((actor) => [actor.id, actor])), ...s.actors } })), () => {})
+  void mentionActors().then((actors) => {
+    const listed = Object.fromEntries(actors.map((actor) => [actor.id, actor]))
+    set((s) => ({ ...s, actors: { ...listed, ...s.actors } }))
+  }, () => {})
   void loadSchemas()
   void loadSchedules()
   void loadTasks({ state: 'open', label: [] }).then((listed) => 'cursor' in listed && !listed.more && set((s) => ({ ...s, tasksCounted: true })))
@@ -216,6 +219,21 @@ export async function boot() {
 /** You as a person, whichever profile the page posts as. None served from an app, which has no visitor to be. */
 let person: Me | null = null
 export const getPerson = () => person
+
+const ACTORS_TTL_MS = 30_000
+let directory: { handle: typeof team; at: number; actors: Promise<ActorDirectoryEntry[]> } | undefined
+
+export function mentionActors(): Promise<ActorDirectoryEntry[]> {
+  const at = Date.now()
+  if (directory?.handle === team && at - directory.at < ACTORS_TTL_MS) return directory.actors
+  const handle = team
+  const actors = handle.actors()
+  directory = { handle, at, actors }
+  void actors.catch(() => {
+    if (directory?.actors === actors) directory = undefined
+  })
+  return actors
+}
 
 const live = new Set<(event: BoardEventView) => void>()
 

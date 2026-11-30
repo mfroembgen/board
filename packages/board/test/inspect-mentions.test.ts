@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { BoardEventView, MessageView } from '../src/api/routes.ts'
 import * as store from '../src/inspect/app/store.ts'
+import { mentionChoices, mentionQuery } from '../src/inspect/app/mention-completion.ts'
 import { notice } from '../src/inspect/app/words.ts'
 
 const ME = { actor: 'vercel:user:u_julian', handle: 'julian' }
@@ -64,6 +65,12 @@ describe('which live messages mention you', () => {
     expect(mentioned(posted(1, '@julian', { deleted: true }))).toEqual([])
   })
 
+  it('uses the viewer flag for linked accounts and suppresses their own posts', () => {
+    const linked = { ...posted(1, '@[gitlab:user:18]'), mentionsViewer: true }
+    const own = { ...posted(2, '@julian'), mentionsViewer: false }
+    expect(mentioned(linked, own)).toEqual(['1'])
+  })
+
   it('counts new posts only, not edits', () => {
     expect(mentioned(event('message.edited', message(1, 'can @julian look?')))).toEqual([])
   })
@@ -94,5 +101,30 @@ describe('a post on its way, when the feed brings it first', () => {
     // Saying something else, it's another post.
     const other = store.applyEvent(state, event('message.posted', message(2, `@[${ADA}] can you look now?`, { by: mine })))
     expect(other.pending).toEqual([pending])
+  })
+})
+
+
+describe('completing a draft mention', () => {
+  it.each(['email@ada', 'email@', `\`@ada`, '~~~ts\n@ada', '[label](@ada', '[@](https://example.com/@ada', '\\@ada'])('skips protected text in %s', (text) => {
+    expect(mentionQuery(text, text.length, text.length)).toBeNull()
+  })
+
+  it('replaces the whole word at the caret and preserves the rest of a draft', () => {
+    const text = 'Ask @ada now'
+    expect(mentionQuery(text, 7, 7)).toEqual({ start: 4, end: 8, text: 'ad' })
+    expect(mentionQuery(text, 6, 7)).toBeNull()
+    const fence = '\`\`\`\n@code\n\`\`\`\n@ada'
+    expect(mentionQuery(fence, fence.length, fence.length)?.text).toBe('ada')
+  })
+
+  it('ranks a visible alias once and breaks ties with participants', () => {
+    const actors = [
+      { id: ADA, kind: 'person' as const, handle: 'ada', name: 'Ada Rivera', avatar: null, aliases: ['arivera', 'ada-chat'] },
+      { id: `${ADA}+review`, kind: 'agent' as const, handle: 'ada/review', name: 'review', avatar: null },
+      { id: 'gitlab:user:20', kind: 'external' as const, handle: 'ada-b', name: 'Ada Baker', avatar: null },
+    ]
+    expect(mentionChoices(actors, 'arivera', []).map(({ id }) => id)).toEqual([ADA])
+    expect(mentionChoices(actors, 'ada', ['gitlab:user:20']).map(({ id }) => id)).toEqual([ADA, 'gitlab:user:20', `${ADA}+review`])
   })
 })

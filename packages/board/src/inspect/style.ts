@@ -436,6 +436,24 @@ button.file:hover { background: var(--shade-hover); color: var(--bright); }
   overflow-y: auto;
 }
 .composer-box textarea::placeholder { color: var(--faint); }
+.composer-entry { position: relative; }
+.mention-choices {
+  position: absolute;
+  z-index: 10;
+  bottom: calc(100% + 4px);
+  left: 8px;
+  max-width: calc(100% - 16px);
+  width: 310px;
+  max-height: min(280px, 40vh);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+  box-shadow: 0 4px 16px #0003;
+}
+.mention-choices button { width: 100%; display: grid; text-align: left; gap: 2px; padding: 6px 8px; }
+.mention-choices button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mention-choices button[aria-selected="true"], .mention-choices button:hover { background: var(--shade); color: var(--bright); }
 .composer-channel { margin: 8px 8px 0; align-self: flex-start; width: min(320px, calc(100% - 16px)); }
 .composer-labels { margin: 8px 12px 0; }
 .composer-footer { display: flex; align-items: center; gap: 2px; min-height: 40px; padding: 2px 8px 8px; }

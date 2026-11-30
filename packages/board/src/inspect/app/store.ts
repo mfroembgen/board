@@ -545,7 +545,8 @@ export function namesOf(state: State): Record<string, string> {
 export function mentionOf(event: BoardEventView, person: Pick<Me, 'actor' | 'handle'>): MessageView | null {
   const message = event.message
   if (event.type !== 'message.posted' || !message || message.deleted || message.by.actor === person.actor) return null
-  return mentionsMe(message.text, { id: person.actor, handle: person.handle }) ? message : null
+  const mentioned = event.mentionsViewer ?? mentionsMe(message.text, { id: person.actor, handle: person.handle })
+  return mentioned ? message : null
 }
 
 // --- tasks: a thread with a state ---------------------------------------------------------

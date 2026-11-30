@@ -467,6 +467,7 @@ function ThreadPane(props: { id: string; target: Where['target']; state: State; 
           role="thread"
           placeholder="reply to thread…"
           known={props.known}
+          participants={[t.root, ...t.replies].map((message) => message.author?.canonicalId ?? message.by.actor)}
           onSend={({ text, noSync, labels, files, later }) => void board.send({ channel: t.root.channel, re: id, text, noSync, labels, files, ...(later ? { later } : {}) })}
           onEditLast={() => {
             const mine = lastOwn([t.root, ...t.replies], state.me!.actor)
