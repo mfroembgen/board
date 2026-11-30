@@ -12,7 +12,7 @@ import type { ExternalAuthor, Link, Origin } from '../contract/external.ts'
 import { actorsReducer, channelsReducer } from '../contract/reducers.ts'
 import { type Actor, type ExternalCopy, type Message } from '../contract/folds.ts'
 import { importedHandle, shownName, userIdOf } from '../contract/profiles.ts'
-import { extractMentions, isEmail, replaceMentions } from '../contract/mentions.ts'
+import { replaceMentions } from '../contract/mentions.ts'
 import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX, IMPORT_BYTES_MAX, MESSAGE_TEXT_MAX, platformAvatar, RemoteWatcherId, type Labels } from '../contract/schemas.ts'
 import { CHANNELS_LIMIT_DEFAULT, INBOX_EVENT_ID_MAX, REGISTERED_WATCHERS_MAX, type Discovery, type InboxEntry, type Me, type ScheduleView } from '../api/routes.ts'
 import type { Protocol } from '../api/protocol.ts'
@@ -367,7 +367,7 @@ function build(options: A2Options, binding: BoardBinding) {
       const { messages } = await reads.messages(filter, { limit: 500, ...(before !== undefined ? { before } : {}) })
       for (const message of messages) {
         ids.add(message.by.actor)
-        for (const token of extractMentions(message.text)) if (token.kind === 'actor' && !isEmail(token.actor)) ids.add(token.actor)
+        for (const id of message.mentionedActors ?? []) ids.add(id)
         for (const reactors of Object.values(message.reactions)) for (const id of reactors) ids.add(id)
       }
       if (messages.length < 500) return ids
@@ -841,7 +841,7 @@ function build(options: A2Options, binding: BoardBinding) {
       const { access } = principal
       const identities = await options.identities?.()
       const viewer = principal.kind === 'person' ? { id: principal.id, handle: principal.handle } : undefined
-      const needsAliases = query.by !== undefined || query.mentions !== undefined || (viewer && identities?.person(viewer.id))
+      const needsAliases = query.by !== undefined || query.mentions !== undefined
       const visibleActors = identities && !access.readsAll && needsAliases ? await actorsIn(access) : undefined
       const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, identities, visibleActors }
       const { events, cursor } = query.last !== undefined ? await lastFeed(feed, query.last, signal) : await pollFeed(feed, (query.wait ?? 0) * 1000, signal)
@@ -984,7 +984,7 @@ function build(options: A2Options, binding: BoardBinding) {
             after: afterAt(body.after),
             attachments,
             links: await linksOf(principal, body.links),
-            introduces,
+            introduces: body.mentioned === undefined ? undefined : introduces,
           })
           return posted.id
         }
@@ -1007,7 +1007,7 @@ function build(options: A2Options, binding: BoardBinding) {
       if (body.op === 'edit') {
         const proof = await authorized('post')
         const commit = async ({ text }: { text: string }) => {
-          await writeEdit(writes, { identity: author, authorized: proof, text: asNamed(text), from: body.from, asAuthor, revision: body.revision, introduces })
+          await writeEdit(writes, { identity: author, authorized: proof, text: asNamed(text), from: body.from, asAuthor, revision: body.revision, introduces: body.mentioned === undefined ? undefined : introduces })
           return ref(found.id)
         }
         const write = { kind: 'edit' as const, id: ref(found.id), channel: found.channel, re: found.re === null ? null : ref(found.re), text: body.text }

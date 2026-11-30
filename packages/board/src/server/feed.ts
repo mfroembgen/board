@@ -1,4 +1,4 @@
-import { displayActor, type IdentitySnapshot, type LinkedPerson } from './identities.ts'
+import { directory, displayActor, visiblePerson, type IdentitySnapshot } from './identities.ts'
 import { carried } from './carried.ts'
 import type { z } from 'zod'
 import type { ActorView, Filters, LinkView, MessageView, BoardEventView, TaskView } from '../api/routes.ts'
@@ -12,7 +12,7 @@ import { foldActors, foldMessages, iso, type Actor, type ActorsState, type Messa
 import { blocksIn } from '../contract/blocks.ts'
 import { authorView, type Author } from '../contract/schemas.ts'
 import { actorParts, type Via } from '../contract/profiles.ts'
-import { mentionsIn, mentionTerm, meTerms } from '../contract/mentions.ts'
+import { extractMentions, handleMatches, mentionsIn, mentionTerm, meTerms } from '../contract/mentions.ts'
 import { own } from '../contract/own.ts'
 import { concernedMessageId } from '../store/project.ts'
 import type { MessageFilter } from '../store/types.ts'
@@ -133,7 +133,7 @@ export function taskView(task: Task): TaskView {
 /** A message as `reader` sees it. Every view names its reader, so none shows a link's snapshot by default. */
 export function view(message: Message, actors: ActorsState, reader: Reader): MessageView {
   // A message folded before mentions were text alone keeps the actor IDs they resolved to.
-  const { blind, version, revision, schedule, task, platformText, mentions: _mentions, ...shown } = message as Message & { mentions?: unknown }
+  const { blind, version, revision, schedule, task, platformText, mentionedActors: _mentionedActors, mentions: _mentions, ...shown } = message as Message & { mentions?: unknown }
   return {
     ...shown,
     ...(task ? { task: taskView(task) } : {}),
@@ -178,11 +178,11 @@ export function whoIs(value: string, actors: ActorsState): { actors: Set<string>
  */
 function authorOf(value: string, context: IdentityFilter): { actors: Set<string>; principals: Set<string> } {
   const me = value === 'me' ? context.me : null
-  const who = me ? { actors: new Set([me.id]), principals: new Set<string>() } : whoIs(value, context.actors)
-  for (const person of matchingPeople(me?.id ?? value, context)) {
-    who.actors.add(person.actor.id)
+  const who = me ? { actors: new Set([me.id]), principals: new Set<string>() } : matchingActors(value, context)
+  for (const id of who.actors) {
+    const person = context.identities?.person(id)
+    if (person?.actor.id !== id) continue
     for (const account of person.accounts) if (visibleActor(account.id, context)) who.actors.add(account.id)
-    if (!me) who.principals.add(person.actor.id)
   }
   return who
 }
@@ -200,23 +200,25 @@ export type IdentityFilter = {
 
 const visibleActor = (id: string, context: IdentityFilter) => context.access.readsAll || context.visibleActors?.has(id) === true || context.me?.id === id
 
-function matchingPeople(value: string, context: IdentityFilter) {
+function matchingActors(value: string, context: IdentityFilter) {
   const { identities, actors } = context
-  if (!identities) return []
-  const exact = identities.person(value)
-  if (exact?.actor.id === value && visibleActor(value, context)) return [exact]
-  if (exact || value.includes(':') || value.includes('/')) return []
-  const people = new Map<string, LinkedPerson>()
-  for (const id of actorSet(value, actors)) {
-    const person = identities.person(id)
-    if (person && visibleActor(id, context)) people.set(person.actor.id, person)
+  if (!identities) return whoIs(value, actors)
+  if (value.includes(':')) {
+    const person = identities.person(value)
+    if (person?.actor.id === value && visiblePerson(person, (id) => visibleActor(id, context)))
+      return { actors: new Set([value]), principals: new Set([value]) }
+    const visible = visibleActor(value, context)
+    const isPerson = own(actors.byId, value)?.kind === 'person'
+    return { actors: new Set(visible ? [value] : []), principals: new Set(visible && isPerson ? [value] : []) }
   }
-  for (const person of identities.people()) {
-    if (person.actor.handle.toLowerCase() !== value.toLowerCase()) continue
-    if (visibleActor(person.actor.id, context) || person.accounts.some(({ id }) => visibleActor(id, context)))
-      people.set(person.actor.id, person)
+  const visible = context.access.readsAll ? null : new Set(context.visibleActors)
+  if (context.me) visible?.add(context.me.id)
+  const matches = handleMatches(directory(actors, identities, visible, null), value.toLowerCase())
+  const entries = matches.aliases && matches.actors.length > 1 ? [] : matches.actors
+  return {
+    actors: new Set(entries.map(({ id }) => id)),
+    principals: new Set(entries.filter(({ kind }) => kind === 'person').map(({ id }) => id)),
   }
-  return [...people.values()]
 }
 
 /**
@@ -233,21 +235,19 @@ export function mentionFilter(value: string, context: IdentityFilter): NonNullab
   const prefixes = new Set<string>()
   const exactAccount = context.identities?.person(value)
   if (exactAccount && exactAccount.actor.id !== value) return { terms: [...terms], prefixes: [] }
-  for (const person of matchingPeople(identity?.id ?? value, context)) {
-    terms.add(person.actor.id).add(mentionTerm(person.actor.handle))
-    for (const { id } of person.accounts) {
-      if (!visibleActor(id, context)) continue
-      terms.add(id)
-      const actor = own(context.actors.byId, id)
-      if (!identity && actor) terms.add(mentionTerm(actor.handle))
-    }
+  const who = matchingActors(identity?.id ?? value, context)
+  for (const id of who.actors) {
+    const person = context.identities?.person(id)
+    if (person?.actor.id !== id) continue
+    terms.add(id).add(mentionTerm(person.actor.handle))
+    for (const account of person.accounts) if (visibleActor(account.id, context)) terms.add(account.id)
   }
   if (identity) return { terms: [...terms], prefixes: [] }
   const under = (name: string) => (name.includes(':') ? `${name}+` : `${mentionTerm(name)}/`)
   prefixes.add(under(value))
-  if (!context.access.readsAll) return { terms: [...terms], prefixes: [...prefixes] }
-  for (const id of actorSet(value, context.actors)) {
-    const actor = own(context.actors.byId, id)!
+  if (context.access.readsAll) for (const id of who.actors) {
+    const actor = own(context.actors.byId, id)
+    if (!actor) continue
     terms.add(id).add(mentionTerm(actor.handle))
     prefixes.add(under(actor.handle)).add(under(id))
   }
@@ -408,7 +408,7 @@ function payloadView(payload: Record<string, unknown>, links: LinkView[] | undef
   // Only `task.claimed` carries a `token`: its hash is the board's to check claims against, and no reader's.
   // A post or an edit from before mentions were text alone carries the actor IDs they resolved to.
   // A post's `along` is the board's own count of what its append carried.
-  const { token: _token, mentions: _mentions, along: _along, ...shown }: Record<string, unknown> = payload
+  const { token: _token, mentions: _mentions, mentionedActors: _mentionedActors, along: _along, ...shown }: Record<string, unknown> = payload
   for (const key of ['id', 're', 'replyTo'] as const) if (typeof shown[key] === 'number') shown[key] = ref(shown[key])
   if (Array.isArray(shown.needs)) shown.needs = (shown.needs as number[]).map(ref)
   if (typeof shown.by === 'object' && shown.by !== null) shown.by = authorView(shown.by as Author)
@@ -416,6 +416,14 @@ function payloadView(payload: Record<string, unknown>, links: LinkView[] | undef
   if (schedule) shown.schedule = { id: scheduleRef(schedule.id), n: schedule.n }
   if (links) shown.links = links
   return shown
+}
+
+function mentionsViewer(payload: Extract<BoardEvent, { type: 'message.posted' }>['payload'], viewer: Me, identities?: IdentitySnapshot): boolean {
+  const owner = (id: string) => identities?.person(id)?.actor.id ?? id
+  if (owner(payload.by.actor) === viewer.id) return false
+  if (payload.mentionedActors !== undefined) return payload.mentionedActors.some((id) => owner(id) === viewer.id)
+  const tokens = extractMentions(payload.text)
+  return tokens.some((token) => token.kind === 'actor' ? owner(token.actor) === viewer.id : payload.from !== null && token.handle === viewer.handle.toLowerCase())
 }
 
 export type FeedItem = { index: number; view: BoardEventView | null }
@@ -440,7 +448,6 @@ export class FeedProjection {
   private readonly criteria: boolean
   private readonly all: boolean
   private readonly options: FeedOptions
-  private readonly viewerMentions: ReturnType<typeof mentionFilter> | undefined
   private readonly access: Access
   /** Where each board message a view links to lives, for a reader that can't read every channel. */
   private readonly linked = new Map<number, string | undefined>()
@@ -451,7 +458,6 @@ export class FeedProjection {
     this.access = options.access
     this.options = options
     this.match = compileFilter(options.filters, { ...options, messages: this.messages })
-    this.viewerMentions = options.viewer && options.identities ? mentionFilter('me', { ...options, me: options.viewer }) : undefined
     this.criteria = hasCriteria(options.filters)
     this.all = options.all
   }
@@ -494,11 +500,8 @@ export class FeedProjection {
       channelOf: (message) => this.messages.byId[message]?.channel ?? this.linked.get(message),
     }
     const view = eventView(event, after, this.actors, reader)
-    if (view.type === 'message.posted' && this.viewerMentions && after) {
-      const viewer = this.options.viewer!.id
-      const writer = reader.identities?.person(after.by.actor)?.actor.id ?? after.by.actor
-      view.mentionsViewer = writer !== viewer && mentionsIn(after.text, this.viewerMentions)
-    }
+    if (event.type === 'message.posted' && this.options.viewer && (reader.identities || event.payload.mentionedActors !== undefined))
+      view.mentionsViewer = mentionsViewer(event.payload, this.options.viewer, reader.identities)
     return { index: event.index, view }
   }
 

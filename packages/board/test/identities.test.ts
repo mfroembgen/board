@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { oidcTokens } from '../src/access/index.ts'
-import { IdentitySnapshot, local } from '../src/backend-local/index.ts'
+import { IdentitySnapshot, local, type LinkedAccount } from '../src/backend-local/index.ts'
 import { slack } from '../src/sync/slack.ts'
 import { channels } from '../src/sync/fn.ts'
 import { board, BOARD_URL, caller, personToken, testAuth, testLocal } from './harness.ts'
@@ -68,5 +68,62 @@ it('projects old imports and routes exact mentions without granting ownership', 
   } finally {
     await hosted.backend.close()
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('uses validated actor visibility and canonical handles for scoped lookups', async () => {
+  const id = 'vercel:user:ada'
+  const alias = 'slack:user:U_ADA'
+  const other = 'slack:user:U_OTHER'
+  const provider = fakePlatform('slack')
+  const account = (id: string): LinkedAccount => ({
+    id, key: 'slack', routable: true, author: { id, handle: 'ada', name: 'ada', avatar: null, isBot: false },
+  })
+  const backend = local({ memory: true, identities: () => new IdentitySnapshot([
+    { actor: { id, handle: 'ada', name: 'Ada Rivera', avatar: null }, accounts: [account(alias)] },
+    { actor: { id: 'vercel:user:lee', handle: 'lee', name: 'Lee', avatar: null }, accounts: [account(other)] },
+  ]) })
+  const team = board({
+    backend, url: BOARD_URL, authenticate: oidcTokens({ ...testAuth, local: testLocal }),
+    sync: { slack: slack({ adapter: provider.adapter }, channels({ C1: 'public', C2: 'private' })) },
+  })
+  const fetch = (request: Request) => team.fetch(request)
+  const token = await personToken('pat')
+  const pat = caller(fetch, token)
+  const scoped = caller(fetch, token, { 'x-board-can': 'public=read' })
+  const intake = (channel: string, id: string, user: string) => team.fetch(new Request(`${BOARD_URL}/webhooks/slack`, {
+    method: 'POST', body: JSON.stringify({ type: 'message', threadId: `slack:${channel}:${id}`, id, text: 'import', user, name: 'ada' }),
+  }))
+  try {
+    await intake('C2', '100', 'U_ADA')
+    await vi.waitFor(async () => expect((await pat('GET', '/messages?channel=private')).body.messages).toHaveLength(1))
+    await pat('POST', '/messages', { channel: 'public', text: `label @[${alias}]` })
+    expect((await scoped('GET', `/actors?id=${id}&id=${alias}`)).body.actors).toEqual([])
+    await intake('C1', '101', 'U_ADA')
+    await intake('C1', '102', 'U_OTHER')
+    await vi.waitFor(async () => expect((await scoped('GET', '/messages?channel=public')).body.messages).toHaveLength(3))
+    expect((await scoped('GET', `/actors?id=${id}`)).body.actors).toMatchObject([{ id, canonicalId: id }])
+    for (const by of [id, 'ada']) {
+      expect((await scoped('GET', `/threads?by=${by}`)).body.threads).toMatchObject([{ message: { by: { actor: alias } } }])
+    }
+    const posted = await pat('POST', '/messages', { channel: 'public', text: 'thanks @ada', noSync: true })
+    expect(posted.body.message.text).toBe(`thanks @[${id}]`)
+  } finally {
+    await backend.close()
+  }
+})
+
+it('returns the committed post with its source author if identity resolution fails', async () => {
+  const backend = local({ memory: true, identities: () => { throw new Error('directory unavailable') } })
+  const team = board({ backend, url: BOARD_URL, authenticate: oidcTokens({ ...testAuth, local: testLocal }) })
+  const pat = caller((request) => team.fetch(request), await personToken('pat'))
+  try {
+    const first = await pat('POST', '/messages', { channel: 'public', text: 'one message', id: 'once' })
+    const repeated = await pat('POST', '/messages', { channel: 'public', text: 'one message', id: 'once' })
+    expect(first.status).toBe(201)
+    expect(first.body.message.author.name).toBe('pat')
+    expect(repeated.body.message.id).toBe(first.body.message.id)
+  } finally {
+    await backend.close()
   }
 })

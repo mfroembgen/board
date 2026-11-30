@@ -696,7 +696,7 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
         const links = await resolveLinks(platform, event.links ?? [], { thread: event.subthread ?? event.thread, message: event.message }, synced?.channel ?? channel)
         const base = {
           ...(links.length ? { links } : {}),
-          ...(event.mentioned?.length ? { mentioned: event.mentioned } : {}),
+          ...(event.mentioned !== undefined ? { mentioned: event.mentioned } : {}),
           author: event.author,
           text: clampText(withNotes(overrides.text ?? event.text, notes), attachments.length > 0),
           ...(attachments.length ? { attachments } : {}),
@@ -735,7 +735,7 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
         else if (event.kind === 'edited') {
           const stored = await messageOf(id)
           const text = clampText(withNotes(overrides.text ?? event.text, stored ? notesIn(stored.text) : []), (stored?.attachments.length ?? 0) > 0)
-          const mentioned = event.mentioned?.length ? { mentioned: event.mentioned } : {}
+          const mentioned = event.mentioned !== undefined ? { mentioned: event.mentioned } : {}
           if (stored && !event.linksOnly && stored.text !== text) await screened(await call('syncImport', { op: 'edit', author, from: key, origin, text, source: from, ...mentioned }))
           const links = stored ? await resolveLinks(platform, event.links ?? [], origin, stored.channel, stored.links) : []
           if (stored && !sameLinks(links, stored.links)) await call('syncImport', { op: 'links', author, from: key, origin, links })

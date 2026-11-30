@@ -69,7 +69,7 @@ import { importedHandle, userIdOf } from '../contract/profiles.ts'
 import type { CallerRequest } from './auth.ts'
 import { avatarSvg } from './avatars.ts'
 import { badRequest, batchTooLarge, forbidden, HttpError, json, notFound, toErrorResponse } from './errors.ts'
-import { extractMentions, settleMentions, type Mentioned, type MentionedActor } from '../contract/mentions.ts'
+import { extractMentions, settleMentions, type Mentioned, type MentionCandidate } from '../contract/mentions.ts'
 import { DroppedError, runMiddleware, type Write, type WriteSource } from './middleware.ts'
 import { createRouter, METHODS, openapi, queryObject, readCapped, readJson, type BoardRoute } from './routing.ts'
 import { FULL_ACCESS, parseCan, type Access } from './access.ts'
@@ -479,7 +479,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
    * candidate: the writer is never refused for a length they didn't type.
    */
   function settler(caller: Caller, signal: AbortSignal) {
-    let listed: Promise<(MentionedActor & { aliases?: string[] | undefined })[]> | null = null
+    let listed: Promise<MentionCandidate[]> | null = null
     // Platform users, whose handle is whatever their platform calls them: see `prefer` below.
     const external = new Set<string>()
     // A caller that may not list the board's actors can name no one by handle.
@@ -488,7 +488,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
         (answer) =>
           answer.actors.map(({ id, handle, name, kind, aliases }) => {
             if (kind === 'external') external.add(id)
-            return { id, handle, name, ...(aliases ? { aliases } : {}) }
+            return { id, handle, name, kind, ...(aliases ? { aliases } : {}) }
           }),
         (error: unknown) => {
           if (error instanceof HttpError && (error.status === 403 || error.status === 404)) return []
@@ -754,9 +754,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
   function introducing(body: Protocol['syncImport']['input']): Protocol['syncImport']['input'] {
     if ((body.op !== 'post' && body.op !== 'edit') || !body.mentioned?.length) return body
     const named = new Set(extractMentions(body.text).flatMap((token) => (token.kind === 'actor' ? [token.actor] : [])))
-    const { mentioned: all, ...rest } = body
-    const mentioned = all.filter((user) => named.has(user.id))
-    return mentioned.length ? { ...rest, mentioned } : rest
+    return { ...body, mentioned: body.mentioned.filter((user) => named.has(user.id)) }
   }
 
   /**

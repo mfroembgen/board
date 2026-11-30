@@ -371,6 +371,7 @@ async function commitPost(
         ...(input.schedule ? { schedule: input.schedule } : {}),
         ...(identity.principal.access.readable(channel!) ? {} : { blind: true as const }),
         ...(input.importedBy !== undefined ? { importedBy: input.importedBy } : {}),
+        ...(input.introduces !== undefined ? { mentionedActors: input.introduces.map(({ id }) => id) } : {}),
       },
     },
     ...synced,
@@ -541,10 +542,14 @@ export async function landedBatch(ctx: WriteContext, identity: Identity, rootId:
 const shownTo = (shown: MessageView, access: Access, sent: string): MessageView => (!access.readable(shown.channel) ? { ...shown, text: sent } : shown)
 
 /** The writer, as the reader of the view its write returns. Only a link to a board message needs a lookup. */
-const readerFor = async (ctx: WriteContext, access: Access, message: Message): Promise<Reader> => ({
-  ...await ctx.reads.reader(access, [message]),
-  identities: await ctx.identities?.(),
-})
+async function readerFor(ctx: WriteContext, access: Access, message: Message): Promise<Reader> {
+  const reader = await ctx.reads.reader(access, [message])
+  try {
+    return { ...reader, identities: await ctx.identities?.() }
+  } catch {
+    return reader
+  }
+}
 
 /**
  * Refuses an external thread another board thread is synced with: taking it
@@ -706,6 +711,7 @@ async function commitEdit(ctx: WriteContext, input: EditInput, message: Message)
       text: input.text,
       by: input.identity.author,
       from: input.from ?? null,
+      ...(input.introduces !== undefined ? { mentionedActors: input.introduces.map(({ id }) => id) } : {}),
     },
   }]
   const { revision } = input

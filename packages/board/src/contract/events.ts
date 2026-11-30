@@ -79,6 +79,7 @@ export const boardEvents = {
        * that sync's to act on. None for the board's own sync, or a write on the board.
        */
       importedBy: ActorId.optional(),
+      mentionedActors: z.array(ActorId).optional(),
     }),
     /**
      * A channel made before anything posted to it. A post makes one too, with no event of its own:
@@ -93,6 +94,7 @@ export const boardEvents = {
       text: MessageText,
       by: Author,
       from: From,
+      mentionedActors: z.array(ActorId).optional(),
     }),
     'message.deleted': z.object({ id: MessageId, thread: ThreadKey, by: Author, from: From }),
     'reaction.added': z.object({ id: MessageId, thread: ThreadKey, emoji: Emoji, by: Author, from: From }),

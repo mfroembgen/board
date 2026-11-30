@@ -132,3 +132,14 @@ describe('settleMentions', () => {
     expect(settleMentions(text, [ada])).toEqual({ text, mentions: [] })
   })
 })
+
+
+it('leaves a provider alias shared by two linked people unresolved', () => {
+  const recipients = [
+    { id: 'board:user:ada', handle: 'ada', name: 'Ada', kind: 'person', aliases: ['team-handle'] },
+    { id: 'board:user:pat', handle: 'pat', name: 'Pat', kind: 'person', aliases: ['team-handle'] },
+  ]
+  const resolved = settleMentions('ask @team-handle', recipients, () => recipients[0]!)
+  expect(resolved.text).toBe('ask @team-handle')
+  expect(resolved.mentions[0]?.candidates.map(({ id }) => id)).toEqual(recipients.map(({ id }) => id))
+})

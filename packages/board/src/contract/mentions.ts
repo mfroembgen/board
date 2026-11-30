@@ -101,7 +101,21 @@ export function replaceMentions(text: string, replace: (token: MentionToken, wri
 
 /** An actor as a write's answer names them. */
 export type MentionedActor = { id: string; handle: string; name: string }
-type MentionCandidate = MentionedActor & { aliases?: readonly string[] | undefined }
+const mentionedActor = ({ id, handle, name }: MentionedActor): MentionedActor => ({ id, handle, name })
+
+export type MentionCandidate = MentionedActor & {
+  aliases?: readonly string[] | undefined
+  kind?: string
+}
+
+export function handleMatches<T extends MentionCandidate>(actors: readonly T[], handle: string) {
+  const direct = actors.filter((actor) => actor.handle.toLowerCase() === handle)
+  const board = direct.filter((actor) => actor.kind !== 'external')
+  if (board.length > 0) return { actors: board, aliases: false }
+  const aliases = actors.filter((actor) => actor.handle.toLowerCase() !== handle
+    && actor.aliases?.some((alias) => alias.toLowerCase() === handle))
+  return { actors: [...direct, ...aliases], aliases: aliases.length > 0 }
+}
 
 /**
  * What became of an `@handle` a write typed. With `actor`, it named that one actor and the text now
@@ -133,10 +147,10 @@ export function settleMentions(
     let mention = found.get(token.handle)
     if (!mention) {
       const named = (of: (handle: string) => string) => actors.filter((actor) => HOLDABLE.test(actor.id) && [actor.handle, ...(actor.aliases ?? [])].some((handle) => of(handle.toLowerCase()) === token.handle))
-      const full = named((handle) => handle)
-      const actor = full.length === 1 ? full[0]! : full.length > 1 ? prefer(full) : null
+      const { actors: full, aliases } = handleMatches(actors.filter(({ id }) => HOLDABLE.test(id)), token.handle)
+      const actor = full.length === 1 ? full[0]! : full.length > 1 && !aliases ? prefer(full) : null
       const under = full.length > 0 || token.handle.includes('/') ? full : named((handle) => handle.slice(handle.indexOf('/') + 1))
-      mention = { written, actor, candidates: actor ? [] : under }
+      mention = { written, actor: actor && mentionedActor(actor), candidates: actor ? [] : under.map(mentionedActor) }
       found.set(token.handle, mention)
     }
     return mention.actor ? `@[${mention.actor.id}]` : null

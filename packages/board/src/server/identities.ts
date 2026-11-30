@@ -45,6 +45,9 @@ export function displayActor<T extends ActorView>(actor: T, id: string, identiti
   return { ...actor, canonicalId, handle, name, avatar }
 }
 
+export const visiblePerson = (person: LinkedPerson, allowed: (id: string) => boolean): boolean =>
+  allowed(person.actor.id) || person.accounts.some(({ id }) => allowed(id))
+
 export function directory(
   actors: ActorsState,
   identities: IdentitySnapshot,
@@ -69,8 +72,9 @@ export function directory(
       aliases.get(canonical.actor.id)!.add(source.handle)
     }
   }
-  for (const { actor } of identities.people()) {
-    if (!allowed(actor.id) || (only && !only.has(actor.id))) continue
+  for (const person of identities.people()) {
+    const { actor } = person
+    if (!visiblePerson(person, allowed) || (only && !only.has(actor.id))) continue
     const { host: _host, ...known } = Object.hasOwn(actors.byId, actor.id) ? actors.byId[actor.id]! : {}
     entries.set(actor.id, { ...known, ...actor, kind: 'person', canonicalId: actor.id })
   }
