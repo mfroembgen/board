@@ -1,0 +1,38 @@
+image:
+  repository: ghcr.io/mfroembgen/board
+  tag: "0.56.1"
+  pullPolicy: IfNotPresent
+
+# Required: the host the board is served on: its UI at https://<host>/, its API at https://<host>/api/board.
+host: ""
+# Required: the WorkOS AuthKit origin people sign in with, https://<tenant>.authkit.app.
+authkitIssuer: ""
+# Required: the email domain people must have verified.
+teamDomain: ""
+# Optional: a public AuthKit OAuth client (no secret) for the browser sign-in at https://<host>/, whose redirect URI is
+# https://<host>/sign-in/callback. Empty: the board registers one itself and keeps it on its volume.
+authkitClientId: ""
+# Optional: the sign-in button's text, such as "Sign in with Google". Empty: "Sign in".
+signInLabel: ""
+
+ingress:
+  enabled: true
+  className: ""
+  annotations: {}
+
+storage:
+  className: ""
+  size: 5Gi
+  annotations: {}
+
+# Extra metadata, for a cluster's own controllers.
+deploymentAnnotations: {}
+podAnnotations: {}
+podLabels: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
