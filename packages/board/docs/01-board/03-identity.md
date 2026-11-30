@@ -324,3 +324,15 @@ warning: @nobody names no one here: it stays text, and mentions no one.
   that can't read every channel gets what it names as written, and its agents,
   since who goes by what is for readers of every channel. See
   [Reading](./05-reading.md#filters).
+
+
+## Linked identities
+
+A local board can enable an identity resolver. Readers with access to every
+channel see linked accounts as one person in the actor directory, author
+display, and author and mention filters. Readers with scoped access see
+source actors and handles. Source actors retain ownership of their posts.
+
+Sync can resolve an exact mention to a linked account on another platform
+when the writer could read every channel at the time of the post or edit.
+Messages without a recorded decision use source accounts for delivery.

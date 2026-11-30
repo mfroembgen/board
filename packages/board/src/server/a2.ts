@@ -12,7 +12,7 @@ import type { ExternalAuthor, Link, Origin } from '../contract/external.ts'
 import { actorsReducer, channelsReducer } from '../contract/reducers.ts'
 import { type Actor, type ExternalCopy, type Message } from '../contract/folds.ts'
 import { importedHandle, shownName, userIdOf } from '../contract/profiles.ts'
-import { replaceMentions } from '../contract/mentions.ts'
+import { extractMentions, isEmail, replaceMentions } from '../contract/mentions.ts'
 import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX, IMPORT_BYTES_MAX, MESSAGE_TEXT_MAX, platformAvatar, RemoteWatcherId, type Labels } from '../contract/schemas.ts'
 import { CHANNELS_LIMIT_DEFAULT, INBOX_EVENT_ID_MAX, REGISTERED_WATCHERS_MAX, type Discovery, type InboxEntry, type Me, type ScheduleView } from '../api/routes.ts'
 import type { Protocol } from '../api/protocol.ts'
@@ -254,7 +254,6 @@ function build(options: A2Options, binding: BoardBinding) {
     store: log,
     scheduler: options.scheduler,
     identities: options.identities,
-    actorsIn,
     registered: { state: registry.state, accessNow: (principal) => binding.accessNow(principal) },
   })
   const schedules = createSchedules({ store: log, scheduler: options.scheduler })
@@ -367,7 +366,7 @@ function build(options: A2Options, binding: BoardBinding) {
       const { messages } = await reads.messages(filter, { limit: 500, ...(before !== undefined ? { before } : {}) })
       for (const message of messages) {
         ids.add(message.by.actor)
-        for (const id of message.mentionedActors ?? []) ids.add(id)
+        for (const token of extractMentions(message.text)) if (token.kind === 'actor' && !isEmail(token.actor)) ids.add(token.actor)
         for (const reactors of Object.values(message.reactions)) for (const id of reactors) ids.add(id)
       }
       if (messages.length < 500) return ids
@@ -463,6 +462,8 @@ function build(options: A2Options, binding: BoardBinding) {
       throw forbidden(`this token doesn't sync ${source.key} here: its board registers its sync entries`)
   }
 
+  const identitiesFor = (access: Access) => access.readsAll ? options.identities?.() : undefined
+
   const methods: ProtocolMethods = {
     async discovery() {
       // As its own code sees it: board() answers a request with who the board is to it, the URL it
@@ -516,10 +517,10 @@ function build(options: A2Options, binding: BoardBinding) {
       // A reader of every channel sees everyone; anyone else, who wrote, was mentioned by ID, or reacted where they read, and themselves.
       const visible = principal.access.readsAll ? null : await actorsIn(principal.access)
       visible?.add(actor.id)
-      const identities = ownSync(caller) ? undefined : await options.identities?.()
+      const identities = ownSync(caller) ? undefined : await identitiesFor(principal.access)
       const wanted = only ? new Set(only) : null
       if (identities) {
-        const actors = directory(state, identities, visible, wanted).map((actor) => {
+        const actors = directory(state, identities, wanted).map((actor) => {
           const via = viaOfRecord(actor)
           return via ? { ...actor, via } : actor
         }).sort((a, b) => a.handle.localeCompare(b.handle))
@@ -544,7 +545,7 @@ function build(options: A2Options, binding: BoardBinding) {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         limit,
       })
-      const reader = { ...await reads.reader(principal.access, messages), identities: await options.identities?.() }
+      const reader = { ...await reads.reader(principal.access, messages), identities: await identitiesFor(principal.access) }
       // A page after a cursor that its limit cut short stops at its last message, so reading on from its cursor
       // reaches the rest; any other has all there is, up to where the board is now.
       const stopped = query.after !== undefined && messages.length === limit ? messages.at(-1)!.id : position
@@ -554,9 +555,8 @@ function build(options: A2Options, binding: BoardBinding) {
       const { principal, actor } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
       const { access } = principal
-      const identities = await options.identities?.()
-      const visibleActors = identities && !access.readsAll && (query.by !== undefined || query.mentions !== undefined) ? await actorsIn(access) : undefined
-      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, identities, visibleActors }), access)
+      const identities = await identitiesFor(access)
+      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, identities }), access)
       const { threads, position, older } = await reads.threads(filter, {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         ...(query.before !== undefined ? { before: olderAt(query.before) } : {}),
@@ -581,7 +581,7 @@ function build(options: A2Options, binding: BoardBinding) {
       if (from === -1) throw new HttpError(400, 'invalid_request', `after: ${after} isn't a message of this thread`)
       const rest = all.slice(from)
       const replies = limit === undefined ? rest : after === undefined ? rest.slice(-limit) : rest.slice(0, limit)
-      const reader = { ...await reads.reader(principal.access, messages), identities: await options.identities?.() }
+      const reader = { ...await reads.reader(principal.access, messages), ...(ownSync(caller) ? { forSync: true as const } : { identities: await identitiesFor(principal.access) }) }
       return {
         message: view(root!, actors, reader),
         replies: replies.map((reply) => view(reply, actors, reader)),
@@ -819,7 +819,7 @@ function build(options: A2Options, binding: BoardBinding) {
         const matches = await pull(queue, { ...pulling, now: Date.now() })
         if (matches.length > 0) {
           // Each was made for what its registrant could read when it matched: its links show what it may read now.
-          const reader = { ...await reads.readerOf(principal.access, matches.flatMap((match) => viewLinkedIds(match.event))), identities: await options.identities?.() }
+          const reader = { ...await reads.readerOf(principal.access, matches.flatMap((match) => viewLinkedIds(match.event))), identities: await identitiesFor(principal.access) }
           return { matches: matches.map((match) => ({ ...match, event: viewedBy(match.event, reader) })) }
         }
         if (Date.now() >= deadline || signal.aborted) return { matches }
@@ -839,11 +839,9 @@ function build(options: A2Options, binding: BoardBinding) {
       const after = query.after !== undefined ? cursorAt(query.after) : undefined
       const { state: actors } = await session.state(actorsReducer)
       const { access } = principal
-      const identities = await options.identities?.()
+      const identities = await identitiesFor(access)
       const viewer = principal.kind === 'person' ? { id: principal.id, handle: principal.handle } : undefined
-      const needsAliases = query.by !== undefined || query.mentions !== undefined
-      const visibleActors = identities && !access.readsAll && needsAliases ? await actorsIn(access) : undefined
-      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, identities, visibleActors }
+      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, identities }
       const { events, cursor } = query.last !== undefined ? await lastFeed(feed, query.last, signal) : await pollFeed(feed, (query.wait ?? 0) * 1000, signal)
       return { events, cursor: ref(cursor) }
     },
@@ -984,6 +982,7 @@ function build(options: A2Options, binding: BoardBinding) {
             after: afterAt(body.after),
             attachments,
             links: await linksOf(principal, body.links),
+            mentionAccess: principal.access,
             introduces: body.mentioned === undefined ? undefined : introduces,
           })
           return posted.id
@@ -1007,7 +1006,7 @@ function build(options: A2Options, binding: BoardBinding) {
       if (body.op === 'edit') {
         const proof = await authorized('post')
         const commit = async ({ text }: { text: string }) => {
-          await writeEdit(writes, { identity: author, authorized: proof, text: asNamed(text), from: body.from, asAuthor, revision: body.revision, introduces: body.mentioned === undefined ? undefined : introduces })
+          await writeEdit(writes, { identity: author, authorized: proof, text: asNamed(text), from: body.from, asAuthor, revision: body.revision, mentionAccess: principal.access, introduces: body.mentioned === undefined ? undefined : introduces })
           return ref(found.id)
         }
         const write = { kind: 'edit' as const, id: ref(found.id), channel: found.channel, re: found.re === null ? null : ref(found.re), text: body.text }

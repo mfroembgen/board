@@ -110,11 +110,11 @@ export type MentionCandidate = MentionedActor & {
 
 export function handleMatches<T extends MentionCandidate>(actors: readonly T[], handle: string) {
   const direct = actors.filter((actor) => actor.handle.toLowerCase() === handle)
-  const board = direct.filter((actor) => actor.kind !== 'external')
-  if (board.length > 0) return { actors: board, aliases: false }
   const aliases = actors.filter((actor) => actor.handle.toLowerCase() !== handle
     && actor.aliases?.some((alias) => alias.toLowerCase() === handle))
-  return { actors: [...direct, ...aliases], aliases: aliases.length > 0 }
+  if (aliases.length === 0) return { actors: direct, aliases: false }
+  const board = direct.filter((actor) => actor.kind !== 'external')
+  return board.length > 0 ? { actors: board, aliases: false } : { actors: [...direct, ...aliases], aliases: true }
 }
 
 /**

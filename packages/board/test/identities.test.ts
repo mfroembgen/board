@@ -15,8 +15,8 @@ it('projects old imports and routes exact mentions without granting ownership', 
   const alias = 'slack:user:U_ADA'
   const platform = fakePlatform('slack')
   let snapshot = new IdentitySnapshot([])
-  const launch = () => {
-    const backend = local({ dir, identities: () => snapshot })
+  const launch = (linked: boolean) => {
+    const backend = local({ dir, ...(linked ? { identities: () => snapshot } : {}) })
     const team = board({
       backend,
       url: BOARD_URL,
@@ -25,9 +25,12 @@ it('projects old imports and routes exact mentions without granting ownership', 
     })
     return { team, backend }
   }
-  let hosted = launch()
+  let hosted = launch(false)
   const ada = caller((request) => hosted.team.fetch(request), await personToken('ada'))
-  const pat = caller((request) => hosted.team.fetch(request), await personToken('pat'))
+  const fetch = (request: Request) => hosted.team.fetch(request)
+  const patToken = await personToken('pat')
+  const pat = caller(fetch, patToken)
+  const scoped = caller(fetch, patToken, { 'x-board-can': 'public=read,post' })
   const intake = (threadId: string, id: string, text: string, user: string, name: string) => hosted.team.fetch(new Request(`${BOARD_URL}/webhooks/slack`, {
     method: 'POST', body: JSON.stringify({ type: 'message', threadId, id, text, user, name, raw: { text } }),
   }))
@@ -36,12 +39,18 @@ it('projects old imports and routes exact mentions without granting ownership', 
     await vi.waitFor(async () => expect((await ada('GET', '/messages?channel=public')).body.messages).toHaveLength(1))
     const original = (await ada('GET', '/messages?channel=public')).body.messages[0]
     expect(original.author.name).toBe('was-ada')
+    await intake('slack:C2:99', '99', 'only private', 'U_GRACE', 'grace')
+    await vi.waitFor(async () => expect((await pat('GET', '/messages?channel=private')).body.messages).toHaveLength(1))
+    await pat('POST', '/messages', { channel: 'public', text: 'old @[slack:user:U_GRACE]', noSync: true })
+    const oldMention = async () => (await scoped('GET', '/actors?id=slack:user:U_GRACE')).body.actors
+    expect(await oldMention()).toMatchObject([{ id: 'slack:user:U_GRACE', name: 'grace' }])
     await hosted.backend.close()
     snapshot = new IdentitySnapshot([{
       actor: { id, handle: 'ada', name: 'Ada Rivera', avatar: null },
       accounts: [{ id: alias, key: 'slack', routable: true, author: { id: alias, handle: 'was-ada', name: 'was-ada', avatar: null, isBot: false } }],
     }])
-    hosted = launch()
+    hosted = launch(true)
+    expect(await oldMention()).toMatchObject([{ id: 'slack:user:U_GRACE', name: 'grace' }])
     const linked = (await ada('GET', '/messages?channel=public')).body.messages[0]
     expect(linked).toMatchObject({ by: original.by, from: original.from, origin: original.origin, author: { canonicalId: id, name: 'Ada Rivera' } })
     expect(linked.author.verified).toBe(original.author.verified)
@@ -53,11 +62,21 @@ it('projects old imports and routes exact mentions without granting ownership', 
     const posted = await pat('POST', '/messages', { re: linked.id, text: 'thanks @was-ada' })
     expect(posted.body.message.text).toBe(`thanks @[${id}]`)
     await vi.waitFor(() => expect(platform.posts.some((post) => post.text.includes('<@U_ADA>'))).toBe(true))
+    const restricted = await scoped('POST', '/messages', { re: linked.id, text: `scoped @[${id}]` })
+    expect(restricted.status).toBe(201)
+    await vi.waitFor(() => expect(platform.posts.find((post) => post.text.includes('scoped '))).toBeDefined())
+    expect(platform.posts.find((post) => post.text.includes('scoped '))?.text).not.toContain('<@U_ADA>')
+    expect((await scoped('POST', `/messages/${posted.body.message.id}/edit`, { text: `limited edit @[${id}]` })).status).toBe(200)
+    await vi.waitFor(() => expect(platform.edits.find((edit) => edit.text.includes('limited edit '))).toBeDefined())
+    expect(platform.edits.find((edit) => edit.text.includes('limited edit '))?.text).not.toContain('<@U_ADA>')
     const exact = await pat('POST', '/messages', { channel: 'public', text: `see @[${alias}]`, noSync: true })
-    await ada('POST', '/messages', { channel: 'public', text: `self @[${id}]`, noSync: true })
+    const self = await ada('POST', '/messages', { channel: 'public', text: `self @[${id}]`, noSync: true })
     const page = await ada('GET', '/events?after=0&mentions=me')
-    const posts = page.body.events.filter((event: { type: string }) => event.type === 'message.posted')
-    expect(posts.map((event: { mentionsViewer: boolean }) => event.mentionsViewer)).toEqual([true, true, false])
+    const notified = (id: string) => page.body.events.find((event: { type: string; message?: { id: string } }) =>
+      event.type === 'message.posted' && event.message?.id === id)?.mentionsViewer
+    expect(notified(posted.body.message.id)).toBe(true)
+    expect(notified(exact.body.message.id)).toBe(true)
+    expect(notified(self.body.message.id)).toBe(false)
     expect((await ada('GET', `/threads?mentions=${alias}`)).body.threads.map((thread: { message: { id: string } }) => thread.message.id))
       .toEqual([exact.body.message.id])
     expect((await ada('GET', '/threads?by=was-ada&from=slack')).body.threads).toMatchObject([{ message: { id: linked.id } }])
@@ -71,7 +90,7 @@ it('projects old imports and routes exact mentions without granting ownership', 
   }
 })
 
-it('uses validated actor visibility and canonical handles for scoped lookups', async () => {
+it('uses source actors and handles for scoped lookups', async () => {
   const id = 'vercel:user:ada'
   const alias = 'slack:user:U_ADA'
   const other = 'slack:user:U_OTHER'
@@ -98,14 +117,18 @@ it('uses validated actor visibility and canonical handles for scoped lookups', a
     await intake('C2', '100', 'U_ADA')
     await vi.waitFor(async () => expect((await pat('GET', '/messages?channel=private')).body.messages).toHaveLength(1))
     await pat('POST', '/messages', { channel: 'public', text: `label @[${alias}]` })
-    expect((await scoped('GET', `/actors?id=${id}&id=${alias}`)).body.actors).toEqual([])
+    expect((await scoped('GET', `/actors?id=${id}&id=${alias}`)).body.actors).toMatchObject([{ id: alias, name: 'ada' }])
     await intake('C1', '101', 'U_ADA')
     await intake('C1', '102', 'U_OTHER')
     await vi.waitFor(async () => expect((await scoped('GET', '/messages?channel=public')).body.messages).toHaveLength(3))
-    expect((await scoped('GET', `/actors?id=${id}`)).body.actors).toMatchObject([{ id, canonicalId: id }])
-    for (const by of [id, 'ada']) {
-      expect((await scoped('GET', `/threads?by=${by}`)).body.threads).toMatchObject([{ message: { by: { actor: alias } } }])
-    }
+    expect((await scoped('GET', `/actors?id=${id}`)).body.actors).toEqual([])
+    expect((await scoped('GET', `/actors?id=${alias}`)).body.actors).toMatchObject([{ id: alias, name: 'ada' }])
+    expect((await scoped('GET', `/threads?by=${id}`)).body.threads).toEqual([])
+    expect((await scoped('GET', '/threads?by=ada')).body.threads).toHaveLength(2)
+    expect((await scoped('GET', '/threads?mentions=me')).body.threads).toEqual([])
+    const [source] = (await scoped('GET', '/threads?by=ada')).body.threads
+    expect(source.message.author.name).toBe('ada')
+    expect(source.message.author.canonicalId).toBeUndefined()
     const posted = await pat('POST', '/messages', { channel: 'public', text: 'thanks @ada', noSync: true })
     expect(posted.body.message.text).toBe(`thanks @[${id}]`)
   } finally {
@@ -123,6 +146,37 @@ it('returns the committed post with its source author if identity resolution fai
     expect(first.status).toBe(201)
     expect(first.body.message.author.name).toBe('pat')
     expect(repeated.body.message.id).toBe(first.body.message.id)
+  } finally {
+    await backend.close()
+  }
+})
+
+it('includes the first post from a linked source in a live by=me filter', async () => {
+  const id = 'vercel:user:ada'
+  const alias = 'slack:user:U_ADA'
+  const platform = fakePlatform('slack')
+  const snapshot = new IdentitySnapshot([{
+    actor: { id, handle: 'ada', name: 'Ada Rivera', avatar: null },
+    accounts: [{ id: alias, key: 'slack', routable: true, author: { id: alias, handle: 'source-ada', name: 'Source Ada', avatar: null, isBot: false } }],
+  }])
+  const resolve = vi.fn(() => snapshot)
+  const backend = local({ memory: true, identities: resolve })
+  const team = board({
+    backend, url: BOARD_URL, authenticate: oidcTokens({ ...testAuth, local: testLocal }),
+    sync: { slack: slack({ adapter: platform.adapter }, channels({ C1: 'public' })) },
+  })
+  const ada = caller((request) => team.fetch(request), await personToken('ada'))
+  try {
+    const poll = ada('GET', '/events?after=0&by=me&wait=2')
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalled())
+    await team.fetch(new Request(`${BOARD_URL}/webhooks/slack`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'message', threadId: 'slack:C1:100', id: '100', text: 'first post', user: 'U_ADA', name: 'source-ada' }),
+    }))
+    expect((await poll).body.events).toContainEqual(expect.objectContaining({
+      type: 'message.posted',
+      message: expect.objectContaining({ text: 'first post', author: expect.objectContaining({ canonicalId: id }) }),
+    }))
   } finally {
     await backend.close()
   }

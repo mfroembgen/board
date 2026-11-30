@@ -1,7 +1,7 @@
 import { canonicalEmoji } from '../contract/emoji.ts'
 import type { BoardClient } from '../client/client.ts'
 import { derivedId } from '../client/ids.ts'
-import type { Actor, ExternalCopy } from '../contract/folds.ts'
+import { syncMessagePolicy, type Actor, type ExternalCopy, type Message } from '../contract/folds.ts'
 import { externalMessageKey, isThreadTarget } from '../contract/external.ts'
 import type { ExternalAuthor, ExternalEvent, ExternalFile, ExternalLink, Origin } from '../contract/external.ts'
 import { fileSize, importedFileName, typeOf } from '../contract/files.ts'
@@ -44,6 +44,8 @@ export type SyncHost = {
   /** Whether sync runs entry `key` here, as the backend says: another deployment may hold it. */
   syncedHere(key: string): Promise<boolean>
 }
+
+type SyncMessage = MessageView & { [syncMessagePolicy]?: Pick<Message, 'linkedMentions'> }
 
 /**
  * The actors sync renders with: who each is, and who this sync is on its board (`principal`), whose
@@ -874,7 +876,8 @@ export function createSyncEngine(entries: Record<string, SyncProvider>) {
   }
 
   /** A board message as markdown for a platform, which converts it to its own format: by `renderer`, or the provider's own. */
-  async function render(key: string, target: string, message: MessageView, actors: Actors, renderer?: Renderer): Promise<{ markdown: string; as?: ProviderSender; deployments?: VercelDeployment[] }> {
+  async function render(key: string, target: string, message: SyncMessage, directory: Actors, renderer?: Renderer): Promise<{ markdown: string; as?: ProviderSender; deployments?: VercelDeployment[] }> {
+    const actors = message[syncMessagePolicy]?.linkedMentions ? directory : { ...directory, identities: undefined }
     const source = actors.byId[message.by.actor]
     const actor = source ? displayActor(source, source.id, actors.identities) : undefined
     // Whose word it is: the principal an actor with a profile writes for, and the platform of the

@@ -76,11 +76,14 @@ export type Message = {
    */
   platformText?: true
   mentionedActors?: string[]
+  linkedMentions?: true
   /** The index of the last event that changed it. Folds from before it existed leave it out. */
   version?: number
   /** The index of its post, or of its last edit or delete. Folds from before it existed leave it out. */
   revision?: number
 }
+
+export const syncMessagePolicy = Symbol('syncMessagePolicy')
 
 export type MessagesState = {
   byId: Record<string, Message>
@@ -127,6 +130,7 @@ function foldMessage(state: MessagesState, event: BoardEvent): Message | undefin
         undelivered: {},
         attachments: payload.attachments ?? [],
         links: payload.links ?? [],
+        ...(payload.linkedMentions ? { linkedMentions: true as const } : {}),
         ...(payload.mentionedActors !== undefined ? { mentionedActors: payload.mentionedActors } : {}),
         ...(payload.schedule ? { schedule: { ...payload.schedule } } : {}),
         ...(payload.blind ? { blind: true as const } : {}),
@@ -140,6 +144,8 @@ function foldMessage(state: MessagesState, event: BoardEvent): Message | undefin
       if (!message || message.deleted) return undefined
       message.text = event.payload.text
       message.editedAt = iso(event.createdAt)
+      if (event.payload.linkedMentions) message.linkedMentions = true
+      else delete message.linkedMentions
       if (event.payload.mentionedActors === undefined) delete message.mentionedActors
       else message.mentionedActors = event.payload.mentionedActors
       if (message.from === null && event.payload.from !== null) message.platformText = true
@@ -151,6 +157,7 @@ function foldMessage(state: MessagesState, event: BoardEvent): Message | undefin
       if (!message || message.deleted) return undefined
       message.deleted = true
       message.text = ''
+      delete message.linkedMentions
       delete message.mentionedActors
       message.reactions = {}
       // Labels are state a filter finds: a tombstone in a label's view would still look open.

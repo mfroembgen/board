@@ -80,6 +80,7 @@ export const boardEvents = {
        */
       importedBy: ActorId.optional(),
       mentionedActors: z.array(ActorId).optional(),
+      linkedMentions: z.literal(true).optional(),
     }),
     /**
      * A channel made before anything posted to it. A post makes one too, with no event of its own:
@@ -95,6 +96,7 @@ export const boardEvents = {
       by: Author,
       from: From,
       mentionedActors: z.array(ActorId).optional(),
+      linkedMentions: z.literal(true).optional(),
     }),
     'message.deleted': z.object({ id: MessageId, thread: ThreadKey, by: Author, from: From }),
     'reaction.added': z.object({ id: MessageId, thread: ThreadKey, emoji: Emoji, by: Author, from: From }),
