@@ -20,6 +20,24 @@ ingress:
   className: ""
   annotations: {}
 
+sync:
+  gitlab:
+    secretName: ""
+    apiUrl: ""
+    excludedPaths: []
+  gchat:
+    secretName: ""
+    projectNumber: ""
+    botUserId: ""
+    spaces: {}
+  triageChannel: ""
+
+webhookIngress:
+  enabled: false
+  className: ""
+  annotations: {}
+  entries: [gchat]
+
 storage:
   className: ""
   size: 5Gi
