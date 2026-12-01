@@ -1,4 +1,5 @@
 import type { A2Store } from 'experimental-a2/server'
+import type { MentionMatch } from '../contract/mentions.ts'
 import type { BoardEvent } from '../contract/events.ts'
 import type { ExternalCopy, Message, SyncedThread } from '../contract/folds.ts'
 
@@ -19,7 +20,7 @@ export type MessageFilter = {
    * Its text mentions one of these: a term `mentionTerms` gives (a handle, an actor ID, an email), or
    * one that starts with a prefix (a person's agents, `julian/`).
    */
-  mentions?: { terms: readonly string[]; prefixes: readonly string[] }
+  mentions?: MentionMatch & { gitlab?: MentionMatch }
   /** The sync key it came from, or `board`. */
   from?: string
   /** Lowercased: a substring of the lowercased text. */

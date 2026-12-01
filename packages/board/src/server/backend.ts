@@ -173,6 +173,7 @@ export type Trust = {
  */
 export interface Backend extends ProtocolMethods {
   settlementActors?: ProtocolMethods['actors']
+  settlementWriters?(caller: Caller, id: string, signal: AbortSignal): Promise<string[]>
   /** Routes of its own, beside the protocol: one at a protocol route's path takes its place. */
   readonly routes: readonly BackendRoute[]
   /**

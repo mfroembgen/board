@@ -490,6 +490,19 @@ function build(options: A2Options, binding: BoardBinding) {
     return { actors: sourceActors(state, visible, null), cursor: ref(index) }
   }
 
+  async function sourceThread(caller: Caller, id: string, signal: AbortSignal) {
+    const { principal } = await identityOf(caller)
+    const at = messageAt(id)
+    const message = await reads.message(at, signal)
+    if (!message || !principal.access.readable(message.channel)) throw notFound(`message not found: #${at}`, 'message_not_found')
+    return { access: principal.access, ...await reads.thread(message.re ?? message.id, signal) }
+  }
+
+  async function settlementWriters(caller: Caller, id: string, signal: AbortSignal) {
+    const { messages } = await sourceThread(caller, id, signal)
+    return messages.map(({ by }) => by.actor)
+  }
+
   const methods: ProtocolMethods = {
     async discovery() {
       // As its own code sees it: board() answers a request with who the board is to it, the URL it
@@ -588,18 +601,15 @@ function build(options: A2Options, binding: BoardBinding) {
       }
     },
     async message(caller, { id, after, limit }, signal) {
-      const { principal } = (await identityOf(caller))
-      const at = messageAt(id)
-      const message = await reads.message(at, signal)
-      if (!message || !principal.access.readable(message.channel)) throw notFound(`message not found: #${at}`, 'message_not_found')
-      const [{ messages, cursor }, { state: actors }] = await Promise.all([reads.thread(message.re ?? message.id, signal), session.state(actorsReducer)])
+      const { access, messages, cursor } = await sourceThread(caller, id, signal)
+      const { state: actors } = await session.state(actorsReducer)
       const [root, ...all] = messages
       // The replies after one of its messages, the first `limit` of them; or with no message, the newest.
       const from = after === undefined ? 0 : messages.findIndex((each) => each.id === messageAt(after))
       if (from === -1) throw new HttpError(400, 'invalid_request', `after: ${after} isn't a message of this thread`)
       const rest = all.slice(from)
       const replies = limit === undefined ? rest : after === undefined ? rest.slice(-limit) : rest.slice(0, limit)
-      const reader = { ...await reads.reader(principal.access, messages), ...await identitiesFor(caller, principal.access) }
+      const reader = { ...await reads.reader(access, messages), ...await identitiesFor(caller, access) }
       return {
         message: view(root!, actors, reader),
         replies: replies.map((reply) => view(reply, actors, reader)),
@@ -1410,6 +1420,7 @@ function build(options: A2Options, binding: BoardBinding) {
   return {
     methods,
     settlementActors,
+    settlementWriters,
     schedules,
     trust: access.trust,
     /** The scheduler's callback, for every A2 server behind the board. */
@@ -1454,6 +1465,7 @@ export function a2(options: A2Options) {
     // Everything it answers is the protocol's.
     routes: [] as BackendRoute[],
     settlementActors: async (...args: Parameters<ProtocolMethods['actors']>) => (await ready()).settlementActors(...args),
+    settlementWriters: async (...args: Parameters<NonNullable<Backend['settlementWriters']>>) => (await ready()).settlementWriters(...args),
     // The board lives here: board() lets its people and own deployments in by default.
     keeps: true,
     // Its grants, in its log: board() checks requests against them.

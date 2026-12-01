@@ -103,6 +103,7 @@ export function local(options: LocalOptions = {}): LocalBackend {
   return {
     ...methods,
     routes: [],
+    settlementWriters: async (...args: Parameters<NonNullable<Backend['settlementWriters']>>) => (await open()).backend.settlementWriters(...args),
     ...(options.identities ? { settlementActors: async (caller: Caller, input: Parameters<ProtocolMethods['actors']>[1], signal: AbortSignal) => (await open()).backend.settlementActors(caller, input, signal) } : {}),
     // The board lives here: board() lets its people and own deployments in by default.
     keeps: true,

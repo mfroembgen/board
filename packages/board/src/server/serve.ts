@@ -505,8 +505,12 @@ export async function createServe(context: BoardContext): Promise<Serve> {
       const writers = new Set<string>()
       if (id !== undefined) {
         try {
-          const { message, replies } = await backend.message(caller, { id }, signal)
-          for (const written of [message, ...replies]) writers.add(written.by.actor)
+          if (backend.settlementWriters) {
+            for (const writer of await backend.settlementWriters(caller, id, signal)) writers.add(writer)
+          } else {
+            const { message, replies } = await backend.message(caller, { id }, signal)
+            for (const written of [message, ...replies]) writers.add(written.by.actor)
+          }
         } catch (error) {
           if (!(error instanceof HttpError && error.status === 404)) throw error
         }

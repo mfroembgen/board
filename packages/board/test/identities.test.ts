@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { oidcTokens } from '../src/access/index.ts'
 import { IdentitySnapshot, local } from '../src/backend-local/index.ts'
+import { chatSdk } from '../src/sync/chat-sdk.ts'
 import { slack } from '../src/sync/slack.ts'
 import { channels } from '../src/sync/fn.ts'
 import { mentionsMe } from '../src/contract/mentions.ts'
@@ -13,21 +14,27 @@ const PERSON = { actor: { id: ADA, handle: 'ada', name: 'Ada Rivera', avatar: nu
 
 async function open(identities?: () => IdentitySnapshot | Promise<IdentitySnapshot>) {
   const platform = fakePlatform('slack')
+  const gitlab = fakePlatform('gitlab')
+  const gchat = fakePlatform('gchat')
   const backend = local({ memory: true, identities })
   const team = board({
     backend,
     url: BOARD_URL,
     authenticate: oidcTokens({ ...testAuth, local: testLocal }),
-    sync: { slack: slack({ adapter: platform.adapter }, channels({ C1: 'public', C2: 'private' })) },
+    sync: {
+      slack: slack({ adapter: platform.adapter }, channels({ C1: 'public', C2: 'private' })),
+      gitlab: chatSdk({ adapter: gitlab.adapter }, channels({ C1: 'public' })),
+      gchat: chatSdk({ adapter: gchat.adapter }, channels({ C1: 'public' })),
+    },
   })
   const fetch = (request: Request) => team.fetch(request)
   const token = await personToken('ada')
   const ada = caller(fetch, token)
   const scoped = caller(fetch, token, { 'x-board-can': 'public=read,post' })
   const pat = caller(fetch, await personToken('pat'))
-  const intake = async (text: string, id = '100', user = 'U_ADA', name = 'source-ada') => {
-    await fetch(new Request(`${BOARD_URL}/webhooks/slack`, {
-      method: 'POST', body: JSON.stringify({ type: 'message', threadId: `slack:C1:${id}`, id, text, user, name }),
+  const intake = async (text: string, id = '100', user = 'U_ADA', name = 'source-ada', source = 'slack') => {
+    await fetch(new Request(`${BOARD_URL}/webhooks/${source}`, {
+      method: 'POST', body: JSON.stringify({ type: 'message', threadId: `${source}:C1:${id}`, id, text, user, name }),
     }))
   }
   return { backend, platform, ada, scoped, pat, intake, fetch }
@@ -222,6 +229,94 @@ it('uses source views while an HTTP sync is registered', async () => {
     expect((await ada('GET', '/threads?by=me')).body.threads).toEqual([])
     expect((await sync('POST', '/watchers', { watch: {} })).status).toBe(200)
     expect((await ada('GET', `/messages/${root.id}`)).body.message.author.canonicalId).toBe(ADA)
+  } finally {
+    await backend.close()
+  }
+})
+
+it('uses only current GitLab usernames for literal GitLab notifications and keeps exact Chat mentions', async () => {
+  const patId = 'vercel:user:pat'
+  const chat = 'gchat:user:22'
+  const gitlab = 'gitlab:user:12'
+  const { backend, ada, pat, intake } = await open(() => new IdentitySnapshot([
+    { ...PERSON, accounts: [{ id: gitlab, handle: 'ada' }] },
+    { actor: { id: patId, handle: 'pat', name: 'Pat', avatar: null }, accounts: [{ id: chat }] },
+  ]))
+  try {
+    await intake('Pat posted in Chat', '100', '22', 'ada', 'gchat')
+    await vi.waitFor(async () => {
+      expect((await pat('GET', `/actors?id=${chat}`)).body.actors).toMatchObject([{ id: chat }])
+    })
+    await intake('ask @ada', '101', '30', 'sam', 'gitlab')
+    expect((await ada('POST', '/messages', { channel: 'public', text: `ask @[${chat}]`, noSync: true })).status).toBe(201)
+    for (const [reader, expected] of [[ada, [true, false]], [pat, [false, true]]] as const) {
+      const mentions = await vi.waitFor(async () => {
+        const { body } = await reader('GET', '/events?after=0&text=ask')
+        expect(body.events).toHaveLength(2)
+        return new Map(body.events.map((event: { message: { text: string }; mentionsViewer: boolean }) => [event.message.text, event.mentionsViewer]))
+      })
+      expect(mentions).toEqual(new Map([['ask @ada', expected[0]], [`ask @[${chat}]`, expected[1]]]))
+    }
+    await intake('ask @pat', '103', '30', 'sam', 'gitlab')
+    await vi.waitFor(async () => {
+      expect((await pat('GET', '/threads?from=gitlab')).body.threads).toHaveLength(2)
+    })
+    for (const [reader, count] of [[ada, 1], [pat, 0]] as const) {
+      expect((await reader('GET', '/threads?from=gitlab&mentions=me')).body.threads).toHaveLength(count)
+      expect((await reader('GET', '/events?after=0&from=gitlab&mentions=me')).body.events).toHaveLength(count)
+    }
+  } finally {
+    await backend.close()
+  }
+})
+
+it('uses the directory username after GitLab reassigns the old username', async () => {
+  const gitlab = 'gitlab:user:12'
+  const { backend, ada, pat, intake } = await open(() => new IdentitySnapshot([
+    { ...PERSON, accounts: [{ id: gitlab, handle: 'new-ada' }] },
+  ]))
+  try {
+    await intake('Ada posted', '100', '12', 'old-ada', 'gitlab')
+    await intake('New owner posted', '101', '22', 'old-ada', 'gitlab')
+    await intake('ask @old-ada', '102', '30', 'sam', 'gitlab')
+    await vi.waitFor(async () => {
+      expect((await ada('GET', '/threads?from=gitlab')).body.threads).toHaveLength(3)
+    })
+    const post = await pat('POST', '/messages', { channel: 'public', text: `ask @[${gitlab}]`, noSync: true })
+    expect(post.status).toBe(201)
+    const matching = async (filter: string) => (await ada('GET', `/threads?${filter}`)).body.threads.map(({ message }: { message: { text: string } }) => message.text)
+    expect.soft(await matching('by=old-ada')).toEqual(['New owner posted'])
+    expect(await matching('by=new-ada')).toEqual(['Ada posted'])
+    expect.soft(await matching('mentions=old-ada')).toEqual(['ask @old-ada'])
+    expect(await matching(`mentions=${gitlab}`)).toEqual([`ask @[${gitlab}]`])
+  } finally {
+    await backend.close()
+  }
+})
+
+it('settles an ambiguous reply using thread writers while the resolver is pending', async () => {
+  let snapshot = Promise.resolve(new IdentitySnapshot([]))
+  const { backend, pat, scoped, intake } = await open(() => snapshot)
+  const pending = Promise.withResolvers<IdentitySnapshot>()
+  try {
+    await intake('in the thread', '100', 'U_ADA', 'shared')
+    await intake('in another thread', '101', 'U_PAT', 'shared')
+    const root = await vi.waitFor(async () => {
+      const { messages } = (await scoped('GET', '/messages?channel=public')).body
+      expect(messages).toHaveLength(2)
+      return messages.find(({ text }: { text: string }) => text === 'in the thread')
+    })
+    snapshot = pending.promise
+    const post = pat('POST', '/messages', { re: root.id, text: 'ask @shared', noSync: true })
+    try {
+      await vi.waitFor(async () => {
+        const { replies } = (await scoped('GET', `/messages/${root.id}`)).body
+        expect(replies).toMatchObject([{ text: `ask @[${SOURCE}]` }])
+      })
+    } finally {
+      pending.resolve(new IdentitySnapshot([]))
+      expect((await post).status).toBe(201)
+    }
   } finally {
     await backend.close()
   }

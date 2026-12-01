@@ -1,4 +1,4 @@
-import { directory, displayActor, type IdentityEvidence, type IdentitySnapshot } from './identities.ts'
+import { displayActor, type IdentityEvidence, type IdentitySnapshot } from './identities.ts'
 import { carried } from './carried.ts'
 import type { z } from 'zod'
 import type { ActorView, Filters, LinkView, MessageView, BoardEventView, TaskView } from '../api/routes.ts'
@@ -12,7 +12,7 @@ import { foldActors, foldMessages, iso, type Actor, type ActorsState, type Messa
 import { blocksIn } from '../contract/blocks.ts'
 import { authorView, type Author } from '../contract/schemas.ts'
 import { actorParts, type Via } from '../contract/profiles.ts'
-import { mentionsIn, mentionTerm, meTerms } from '../contract/mentions.ts'
+import { mentionsIn, mentionTerm, meTerms, type MentionMatch } from '../contract/mentions.ts'
 import { own } from '../contract/own.ts'
 import { concernedMessageId } from '../store/project.ts'
 import type { MessageFilter } from '../store/types.ts'
@@ -193,6 +193,10 @@ export type IdentityFilter = IdentityEvidence & {
   access: Access
 }
 
+function confirmedHandle(id: string, identities: IdentitySnapshot | undefined): string | undefined {
+  return identities?.person(id)?.accounts.find((account) => account.id === id)?.handle
+}
+
 function matchingActors(value: string, context: IdentityFilter) {
   const { identities, actors } = context
   const who = whoIs(value, actors)
@@ -204,19 +208,73 @@ function matchingActors(value: string, context: IdentityFilter) {
   }
   if (value.includes(':')) return who
   const handle = value.toLowerCase()
-  for (const entry of directory(actors, identities, null)) {
-    if (entry.kind !== 'person' || !entry.canonicalId) continue
-    if (entry.handle.toLowerCase() !== handle && !entry.aliases?.some((alias) => alias.toLowerCase() === handle)) continue
-    who.actors.add(entry.id)
-    who.principals.add(entry.id)
+  for (const id of who.actors) {
+    const current = confirmedHandle(id, identities)
+    if ((current !== undefined && current.toLowerCase() !== handle) || (id.startsWith('gchat:user:') && identities.person(id)))
+      who.actors.delete(id)
+  }
+  for (const { id } of Object.values(actors.byId)) {
+    const person = identities.person(id)
+    if (!person || who.actors.has(person.actor.id)) continue
+    const names = [person.actor.handle, ...person.accounts.flatMap(({ id, handle }) =>
+      id.startsWith('gchat:user:') ? [] : [handle ?? own(actors.byId, id)?.handle])]
+    if (!names.some((name) => name?.toLowerCase() === handle)) continue
+    who.actors.add(person.actor.id)
+    who.principals.add(person.actor.id)
   }
   return who
 }
 
-function linkedMentionTerms(id: string, identities: IdentitySnapshot | undefined, actors: ActorsState): string[] {
+function linkedMentionTerms(id: string, identities: IdentitySnapshot | undefined, actors: ActorsState, importedGitLab = false): string[] {
   const person = identities?.person(id)
   if (!person || person.actor.id !== id) return []
-  return [...meTerms(person.actor), ...person.accounts.flatMap(({ id, handle }) => meTerms({ id, handle: handle ?? own(actors.byId, id)?.handle }))]
+  const terms = importedGitLab ? [id] : meTerms(person.actor)
+  for (const account of person.accounts) {
+    const { id, handle } = account
+    const literal = importedGitLab
+      ? (gitLabAccount(id) ? handle : undefined)
+      : (id.startsWith('gchat:user:') ? undefined : handle ?? own(actors.byId, id)?.handle)
+    terms.push(...meTerms({ id, handle: literal }))
+  }
+  return terms
+}
+
+const gitLabAccount = (id: string) => id.startsWith('gitlab:user:')
+const importedFromGitLab = ({ by, from }: Pick<Message, 'by' | 'from'>) => from !== null && gitLabAccount(by.actor)
+const underMention = (name: string) => (name.includes(':') ? `${name}+` : `${mentionTerm(name)}/`)
+
+function gitLabMentionMatch(value: string, context: IdentityFilter, ids: Set<string>): MentionMatch | undefined {
+  const identities = context.identities
+  if (!identities) return
+  const terms = new Set<string>()
+  const prefixes = new Set<string>()
+  let linked = false
+  let unlinked = false
+  for (const id of ids) {
+    const person = identities.person(id)
+    if (!person) {
+      unlinked = true
+      const actor = own(context.actors.byId, id)
+      if (actor) terms.add(id).add(mentionTerm(actor.handle))
+      if (actor) prefixes.add(underMention(actor.handle)).add(underMention(id))
+      continue
+    }
+    linked = true
+    if (person.actor.id === id) {
+      for (const term of linkedMentionTerms(id, identities, context.actors, true)) terms.add(term)
+    } else {
+      terms.add(id)
+      const handle = gitLabAccount(id) ? confirmedHandle(id, identities) : undefined
+      if (handle) terms.add(mentionTerm(handle))
+    }
+    if (value !== 'me') prefixes.add(underMention(id))
+  }
+  if (!linked) return
+  if (unlinked && value !== 'me') {
+    terms.add(mentionTerm(value))
+    prefixes.add(underMention(value))
+  }
+  return { terms: [...terms], prefixes: [...prefixes] }
 }
 
 /**
@@ -233,16 +291,21 @@ export function mentionFilter(value: string, context: IdentityFilter): NonNullab
   const prefixes = new Set<string>()
   const who = matchingActors(identity?.id ?? value, context)
   for (const id of who.actors) for (const term of linkedMentionTerms(id, context.identities, context.actors)) terms.add(term)
-  if (identity) return { terms: [...terms], prefixes: [] }
-  const under = (name: string) => (name.includes(':') ? `${name}+` : `${mentionTerm(name)}/`)
-  prefixes.add(under(value))
+  const gitlab = gitLabMentionMatch(value, context, who.actors)
+  const source = gitlab ? { gitlab } : {}
+  if (identity) return { terms: [...terms], prefixes: [], ...source }
+  prefixes.add(underMention(value))
   if (context.access.readsAll) for (const id of who.actors) {
     const actor = own(context.actors.byId, id)
     if (!actor) continue
-    terms.add(id).add(mentionTerm(actor.handle))
-    prefixes.add(under(actor.handle)).add(under(id))
+    terms.add(id)
+    prefixes.add(underMention(id))
+    if (id.startsWith('gchat:user:') && context.identities?.person(id)) continue
+    const handle = confirmedHandle(id, context.identities) ?? actor.handle
+    terms.add(mentionTerm(handle))
+    prefixes.add(underMention(handle))
   }
-  return { terms: [...terms], prefixes: [...prefixes] }
+  return { terms: [...terms], prefixes: [...prefixes], ...source }
 }
 
 /** Whether `author` is one of `who`: its actor, or an agent of one of its people. */
@@ -285,7 +348,7 @@ export function compileFilter(
     }
     if (re !== undefined && message.id !== re && message.re !== re) return false
     if (by !== null && !covers(by, message.by.actor, message.by.principal)) return false
-    if (mentions !== null && !mentionsIn(message.text, mentions)) return false
+    if (mentions !== null && !mentionsIn(message.text, mentions.gitlab && importedFromGitLab(message) ? mentions.gitlab : mentions)) return false
     if (filters.from !== undefined && (message.from ?? 'board') !== filters.from) return false
     if (text !== undefined && !message.text.toLowerCase().includes(text)) return false
     if (labels.length > 0) {
@@ -495,11 +558,13 @@ export class FeedProjection {
     const view = eventView(event, after, this.actors, reader)
     const { viewer } = this.options
     if (event.type === 'message.posted' && viewer) {
-      const terms = linkedMentionTerms(viewer.id, reader.identities, this.actors)
+      const { by, text, from } = event.payload
+      const importedGitLab = importedFromGitLab({ by, from })
+      const terms = linkedMentionTerms(viewer.id, reader.identities, this.actors, importedGitLab)
       if (terms.length) {
-        const { by, text } = event.payload
         const author = reader.identities?.person(by.actor)?.actor.id ?? by.actor
-        view.mentionsViewer = author !== viewer.id && mentionsIn(text, { terms: [...meTerms(viewer), ...terms], prefixes: [] })
+        if (!importedGitLab) terms.push(...meTerms(viewer))
+        view.mentionsViewer = author !== viewer.id && mentionsIn(text, { terms, prefixes: [] })
       }
     }
     return { index: event.index, view }
