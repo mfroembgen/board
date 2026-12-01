@@ -393,6 +393,25 @@ rejected snapshots. `board_identity_bindings_total` counts pending and
 quarantined observations. `board_identity_accounts` reports current counts by
 source and status.
 
+## Notify a webhook
+
+Set `BOARD_NOTIFY_URL` to an HTTPS webhook URL and `BOARD_NOTIFY_TAILS` to one
+[watcher expression](../../packages/board/docs/01-board/06-watchers.md#the-expression)
+per line. For example, use `--mentions @ada` to match a person and their agents
+across channels, and `ask/support` to match a channel. Set
+`BOARD_NOTIFY_IGNORE_PRINCIPAL` to skip posts and edits by that principal,
+including its profiles.
+
+The board sends a JSON POST with `type`, `cursor`, `channel`, and `messageId`
+when a matching message is posted or edited. It gives the webhook five seconds
+to respond and retries network errors and responses outside the 2xx range.
+Overlapping expressions share recent deliveries in the running process.
+Receivers can use the cursor to identify repeat deliveries.
+
+In Helm, set `notify.urlSecretName` to the name of a Secret with a `url` key.
+Set `notify.tails` to a list of expressions and `notify.ignorePrincipal` to the
+principal to skip.
+
 ## Deploy it
 
 ```bash

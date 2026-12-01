@@ -35,6 +35,11 @@ sync:
     spaces: {}
   triageChannel: ""
 
+notify:
+  urlSecretName: ""
+  tails: []
+  ignorePrincipal: ""
+
 directory:
   gitlab:
     enabled: false

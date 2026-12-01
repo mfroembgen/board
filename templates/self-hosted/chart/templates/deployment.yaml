@@ -125,6 +125,21 @@ spec:
             - name: GOOGLE_CHAT_SPACES
               value: {{ include "board.spaces" . | quote }}
             {{- end }}
+            {{- with .Values.notify }}
+            {{- if .urlSecretName }}
+            - name: BOARD_NOTIFY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .urlSecretName | quote }}
+                  key: url
+            - name: BOARD_NOTIFY_TAILS
+              value: {{ required "notify.tails is required with notify.urlSecretName" .tails | join "\n" | quote }}
+            {{- with .ignorePrincipal }}
+            - name: BOARD_NOTIFY_IGNORE_PRINCIPAL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.sync.triageChannel }}
             - name: BOARD_TRIAGE_CHANNEL
               value: {{ . | quote }}
