@@ -90,8 +90,12 @@ test('a CI job gets only what a grant gives it', async () => {
   assert.equal((await call(job, 'POST', '/messages', { channel: 'ci/board', text: 'more' })).status, 403)
 })
 
-test('local board notifies on mentions and channel activity, and skips its own principal', { timeout: 15000 }, async (t) => {
+test('local board notifies on mentions and channel activity, and skips its own principal', { timeout: 25000 }, async (t) => {
   const hook = 'https://webhook.test/test-token'
+  for (const url of ['invalid-test-token', 'http://webhook.test/test-token']) {
+    assert.throws(() => notifyFromEnv({ BOARD_NOTIFY_URL: url, BOARD_NOTIFY_TAILS: 'ask/support' }),
+      /^Error: BOARD_NOTIFY_URL must be an HTTPS URL without user info$/)
+  }
   const notify = notifyFromEnv({
     BOARD_NOTIFY_URL: hook,
     BOARD_NOTIFY_TAILS: '  --mentions @ada\n--mentions=authkit:user:user_ada\n\nask/support\n',
@@ -125,6 +129,7 @@ test('local board notifies on mentions and channel activity, and skips its own p
   const mention = await write(lee, '/messages', { channel: 'general', text: 'ping @ada' })
   await eventually(async () => deliveries.find((entry) => entry.messageId === mention))
   const own = await write(ada, '/messages', { channel: 'ask/support', text: 'ping @ada' }, 'agent')
+  await write(ada, `/messages/${own}/edit`, { text: 'updated ping @ada' }, 'agent')
   const profile = await write(lee, '/messages', { channel: 'general', text: 'ping @ada/agent' })
   const channel = await write(lee, '/messages', { re: own, text: 'ordinary reply' })
   const overlap = await write(lee, '/messages', { re: own, text: 'ping @ada/agent' })
@@ -135,7 +140,7 @@ test('local board notifies on mentions and channel activity, and skips its own p
     deliveries.filter((entry) => entry.messageId === messageId && entry.type === type)
   await eventually(async () => (
     matching(overlap, 'message.edited').length >= 2 && matching(outage, 'message.posted').length >= 2 ? true : undefined
-  ), 10000)
+  ), 15000)
   assert.ok(logs.some((line) => line.includes('notification request failed')))
   const expected = [
     { type: 'message.posted', channel: 'general', messageId: mention, attempts: 1 },

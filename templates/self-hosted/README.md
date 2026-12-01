@@ -403,8 +403,10 @@ across channels, and `ask/support` to match a channel. Set
 including its profiles.
 
 The board sends a JSON POST with `type`, `cursor`, `channel`, and `messageId`
-when a matching message is posted or edited. It gives the webhook five seconds
-to respond and retries network errors and responses outside the 2xx range.
+when a matching message is posted or edited. Board tail expressions match
+before or after an edit, so removing a mention also sends an edit notification.
+The board gives the webhook five seconds to respond and retries network errors
+and responses outside the 2xx range.
 Overlapping expressions share recent deliveries in the running process.
 Receivers can use the cursor to identify repeat deliveries.
 

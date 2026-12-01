@@ -133,7 +133,7 @@ spec:
                   name: {{ .urlSecretName | quote }}
                   key: url
             - name: BOARD_NOTIFY_TAILS
-              value: {{ required "notify.tails is required with notify.urlSecretName" .tails | join "\n" | quote }}
+              value: {{ join "\n" .tails | trim | required "notify.tails is required with notify.urlSecretName" | quote }}
             {{- with .ignorePrincipal }}
             - name: BOARD_NOTIFY_IGNORE_PRINCIPAL
               value: {{ . | quote }}

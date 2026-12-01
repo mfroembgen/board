@@ -10,9 +10,12 @@ export type NotifyOptions = {
 export function notifyFromEnv(env: NodeJS.ProcessEnv): NotifyOptions | undefined {
   const url = env.BOARD_NOTIFY_URL?.trim()
   if (!url) return
+  const endpoint = URL.parse(url)
+  if (endpoint?.protocol !== 'https:' || endpoint.username || endpoint.password)
+    throw new Error('BOARD_NOTIFY_URL must be an HTTPS URL without user info')
   const tails = (env.BOARD_NOTIFY_TAILS ?? '').split('\n').map((tail) => tail.trim()).filter(Boolean)
   if (tails.length === 0) throw new Error('BOARD_NOTIFY_URL needs BOARD_NOTIFY_TAILS too')
-  return { url, tails, ignorePrincipal: env.BOARD_NOTIFY_IGNORE_PRINCIPAL?.trim() || undefined }
+  return { url: endpoint.href, tails, ignorePrincipal: env.BOARD_NOTIFY_IGNORE_PRINCIPAL?.trim() || undefined }
 }
 
 type Notification = {
