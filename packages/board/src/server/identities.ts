@@ -1,14 +1,10 @@
 import type { ActorDirectoryEntry, ActorView } from '../api/routes.ts'
-import type { ExternalAuthor } from '../contract/external.ts'
 import type { Actor, ActorsState } from '../contract/folds.ts'
+import { own } from '../contract/own.ts'
 import { actorParts } from '../contract/profiles.ts'
+import type { Access } from './access.ts'
 
-export type LinkedAccount = {
-  id: string
-  key: string
-  author: ExternalAuthor
-  routable: boolean
-}
+export type LinkedAccount = { id: string }
 
 export type LinkedPerson = {
   actor: Pick<Actor, 'id' | 'handle' | 'name' | 'avatar'>
@@ -17,26 +13,30 @@ export type LinkedPerson = {
 
 export class IdentitySnapshot {
   private readonly byId = new Map<string, LinkedPerson>()
-  private readonly byPerson = new Map<string, LinkedPerson>()
 
   constructor(people: readonly LinkedPerson[]) {
     for (const person of people) {
-      this.byPerson.set(person.actor.id, person)
+      if (!person.accounts.length) continue
       this.byId.set(person.actor.id, person)
-      for (const account of person.accounts) this.byId.set(account.id, person)
+      for (const { id } of person.accounts) this.byId.set(id, person)
     }
   }
 
   person(id: string): LinkedPerson | undefined {
     return actorParts(id).profile === null ? this.byId.get(id) : undefined
   }
-
-  people(): Iterable<LinkedPerson> {
-    return this.byPerson.values()
-  }
 }
 
 export type ResolveIdentities = () => IdentitySnapshot | Promise<IdentitySnapshot>
+
+export async function resolveIdentities(access: Access, resolve?: ResolveIdentities): Promise<IdentitySnapshot | undefined> {
+  if (!access.readsAll) return undefined
+  try {
+    return await resolve?.()
+  } catch {
+    return undefined
+  }
+}
 
 export function displayActor<T extends ActorView>(actor: T, id: string, identities?: IdentitySnapshot): T {
   const person = identities?.person(id)
@@ -45,36 +45,27 @@ export function displayActor<T extends ActorView>(actor: T, id: string, identiti
   return { ...actor, canonicalId, handle, name, avatar }
 }
 
-export function directory(
-  actors: ActorsState,
-  identities: IdentitySnapshot,
-  only: ReadonlySet<string> | null,
-): ActorDirectoryEntry[] {
+export function directory(actors: ActorsState, identities: IdentitySnapshot, only: ReadonlySet<string> | null): ActorDirectoryEntry[] {
   const entries = new Map<string, ActorDirectoryEntry>()
-  const aliases = new Map<string, Set<string>>()
   for (const source of Object.values(actors.byId)) {
-    if (only && !only.has(source.id)) continue
     const { host: _host, ...actor } = source
-    const shown = displayActor(actor, actor.id, identities)
-    const canonical = identities.person(actor.id)
-    if (only || !canonical) {
-      entries.set(actor.id, shown)
+    const person = identities.person(actor.id)
+    if (!person) {
+      if (!only || only.has(actor.id)) entries.set(actor.id, actor)
       continue
     }
-    if (!entries.has(canonical.actor.id)) entries.set(canonical.actor.id, { ...canonical.actor, kind: 'person', canonicalId: canonical.actor.id })
-    if (source.handle !== shown.handle && canonical.accounts.some(({ id, routable }) => id === source.id && routable)) {
-      if (!aliases.has(canonical.actor.id)) aliases.set(canonical.actor.id, new Set())
-      aliases.get(canonical.actor.id)!.add(source.handle)
+    const { id, handle } = person.actor
+    if (only?.has(actor.id) && actor.id !== id) {
+      entries.set(actor.id, displayActor(actor, actor.id, identities))
     }
+    if (entries.has(id) || (only && !only.has(id))) continue
+    const sources = person.accounts.flatMap(({ id }) => own(actors.byId, id) ?? []).sort((a, b) => a.id.localeCompare(b.id))
+    const aliases = [...new Set(sources.map((source) => source.handle))].filter((alias) => alias !== handle).sort()
+    const { host: _canonicalHost, ...known } = own(actors.byId, id) ?? {}
+    const entry: ActorDirectoryEntry = { ...known, ...person.actor, kind: 'person', canonicalId: id }
+    if (aliases.length) entry.aliases = aliases
+    if (sources[0]) entry.mentionId = sources[0].id
+    entries.set(id, entry)
   }
-  for (const person of identities.people()) {
-    const { actor } = person
-    if (only && !only.has(actor.id)) continue
-    const { host: _host, ...known } = Object.hasOwn(actors.byId, actor.id) ? actors.byId[actor.id]! : {}
-    entries.set(actor.id, { ...known, ...actor, kind: 'person', canonicalId: actor.id })
-  }
-  return [...entries.values()].map((entry) => {
-    const handles = aliases.get(entry.id)
-    return handles ? { ...entry, aliases: [...handles].sort() } : entry
-  })
+  return [...entries.values()]
 }

@@ -333,6 +333,6 @@ channel see linked accounts as one person in the actor directory, author
 display, and author and mention filters. Readers with scoped access see
 source actors and handles. Source actors retain ownership of their posts.
 
-Sync can resolve an exact mention to a linked account on another platform
-when the writer could read every channel at the time of the post or edit.
-Messages without a recorded decision use source accounts for delivery.
+Links can expand board notifications to the person's source actor IDs and
+handles. A directory outage or expired evidence falls back to source actors.
+Sync delivery uses the same text and actor records with or without a resolver.

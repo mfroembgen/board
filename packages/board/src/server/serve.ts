@@ -69,7 +69,7 @@ import { importedHandle, userIdOf } from '../contract/profiles.ts'
 import type { CallerRequest } from './auth.ts'
 import { avatarSvg } from './avatars.ts'
 import { badRequest, batchTooLarge, forbidden, HttpError, json, notFound, toErrorResponse } from './errors.ts'
-import { extractMentions, settleMentions, type Mentioned, type MentionCandidate } from '../contract/mentions.ts'
+import { extractMentions, settleMentions, type Mentioned, type MentionedActor } from '../contract/mentions.ts'
 import { DroppedError, runMiddleware, type Write, type WriteSource } from './middleware.ts'
 import { createRouter, METHODS, openapi, queryObject, readCapped, readJson, type BoardRoute } from './routing.ts'
 import { FULL_ACCESS, parseCan, type Access } from './access.ts'
@@ -479,16 +479,16 @@ export async function createServe(context: BoardContext): Promise<Serve> {
    * candidate: the writer is never refused for a length they didn't type.
    */
   function settler(caller: Caller, signal: AbortSignal) {
-    let listed: Promise<MentionCandidate[]> | null = null
+    let listed: Promise<MentionedActor[]> | null = null
     // Platform users, whose handle is whatever their platform calls them: see `prefer` below.
     const external = new Set<string>()
     // A caller that may not list the board's actors can name no one by handle.
     const actors = () =>
-      (listed ??= backend.actors(caller, {}, signal).then(
+      (listed ??= (backend.settlementActors ?? backend.actors).call(backend, caller, {}, signal).then(
         (answer) =>
-          answer.actors.map(({ id, handle, name, kind, aliases }) => {
+          answer.actors.map(({ id, handle, name, kind }) => {
             if (kind === 'external') external.add(id)
-            return { id, handle, name, kind, ...(aliases ? { aliases } : {}) }
+            return { id, handle, name }
           }),
         (error: unknown) => {
           if (error instanceof HttpError && (error.status === 403 || error.status === 404)) return []
@@ -506,7 +506,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
       if (id !== undefined) {
         try {
           const { message, replies } = await backend.message(caller, { id }, signal)
-          for (const written of [message, ...replies]) writers.add(written.author?.canonicalId ?? written.by.actor)
+          for (const written of [message, ...replies]) writers.add(written.by.actor)
         } catch (error) {
           if (!(error instanceof HttpError && error.status === 404)) throw error
         }
@@ -754,7 +754,9 @@ export async function createServe(context: BoardContext): Promise<Serve> {
   function introducing(body: Protocol['syncImport']['input']): Protocol['syncImport']['input'] {
     if ((body.op !== 'post' && body.op !== 'edit') || !body.mentioned?.length) return body
     const named = new Set(extractMentions(body.text).flatMap((token) => (token.kind === 'actor' ? [token.actor] : [])))
-    return { ...body, mentioned: body.mentioned.filter((user) => named.has(user.id)) }
+    const { mentioned: all, ...rest } = body
+    const mentioned = all.filter((user) => named.has(user.id))
+    return mentioned.length ? { ...rest, mentioned } : rest
   }
 
   /**
@@ -1078,7 +1080,6 @@ export async function createServe(context: BoardContext): Promise<Serve> {
   ) as unknown as ProtocolMethods
   engine?.bind({
     backend: synced,
-    identities: backend.identities,
     client: (platform, trigger) => clientAs({ platform: { author: platform.author, key: platform.key, respond: platform.respond }, origin: { via: platform.via } }, trigger),
     syncedHere: async (key) => (backend.syncedHere ? backend.syncedHere(key) : true),
   })

@@ -1,3 +1,4 @@
+import { resolveIdentities, type ResolveIdentities } from './identities.ts'
 import { derivedId } from '../client/ids.ts'
 import { ALONG_MAX, type BoardEvent } from '../contract/events.ts'
 import type { Link, Origin } from '../contract/external.ts'
@@ -35,7 +36,7 @@ export function deploymentIdentity(actor: string, handle: string): Identity {
 }
 
 export type WriteContext = {
-  identities?: import('./identities.ts').ResolveIdentities | undefined
+  identities?: ResolveIdentities | undefined
   session: BoardSession
   /** The board's tables, where writes check what they write to. */
   reads: BoardReads
@@ -217,7 +218,6 @@ export type PostInput = WriteOrigin & {
   links?: Link[]
   /** The platform users an import's text mentions, for the board to meet: see `metBy`. */
   introduces?: Actor[] | undefined
-  mentionAccess?: Access
   /** The schedule send that posts it. */
   schedule?: { id: number; n: number }
   /** The principal of the sync elsewhere that imports it, whose copy its `origin` is. */
@@ -350,7 +350,6 @@ async function commitPost(
       payload: { thread, target, kind, cause, by: identity.author },
     })),
   )
-  const linkedMentions = ctx.identities && (input.mentionAccess ?? identity.principal.access).readsAll
   const events: Events = [
     ...(seen ? [seen] : []),
     ...metBy(input.introduces, actors, identity.actor.id),
@@ -373,8 +372,6 @@ async function commitPost(
         ...(input.schedule ? { schedule: input.schedule } : {}),
         ...(identity.principal.access.readable(channel!) ? {} : { blind: true as const }),
         ...(input.importedBy !== undefined ? { importedBy: input.importedBy } : {}),
-        ...(linkedMentions ? { linkedMentions: true as const } : {}),
-        ...(input.introduces !== undefined ? { mentionedActors: input.introduces.map(({ id }) => id) } : {}),
       },
     },
     ...synced,
@@ -546,13 +543,7 @@ const shownTo = (shown: MessageView, access: Access, sent: string): MessageView 
 
 /** The writer, as the reader of the view its write returns. Only a link to a board message needs a lookup. */
 async function readerFor(ctx: WriteContext, access: Access, message: Message): Promise<Reader> {
-  const reader = await ctx.reads.reader(access, [message])
-  if (!access.readsAll) return reader
-  try {
-    return { ...reader, identities: await ctx.identities?.() }
-  } catch {
-    return reader
-  }
+  return { ...await ctx.reads.reader(access, [message]), identities: await resolveIdentities(access, ctx.identities) }
 }
 
 /**
@@ -690,7 +681,6 @@ export type EditInput = WriteOrigin & {
   revision?: number | undefined
   /** As a post's: the platform users an import's text now mentions. */
   introduces?: Actor[] | undefined
-  mentionAccess?: Access
 }
 
 export async function writeEdit(ctx: WriteContext, input: EditInput): Promise<void> {
@@ -716,8 +706,6 @@ async function commitEdit(ctx: WriteContext, input: EditInput, message: Message)
       text: input.text,
       by: input.identity.author,
       from: input.from ?? null,
-      ...(ctx.identities && (input.mentionAccess ?? input.identity.principal.access).readsAll ? { linkedMentions: true as const } : {}),
-      ...(input.introduces !== undefined ? { mentionedActors: input.introduces.map(({ id }) => id) } : {}),
     },
   }]
   const { revision } = input

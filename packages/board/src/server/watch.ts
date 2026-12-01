@@ -79,7 +79,6 @@ export const registrantSession = (owner: string) => watchSession(`@${owner}`)
 export function createWatchers(options: {
   /** This project's watchers, by ID. */
   watch: Record<string, { tail: string }>
-  identities?: import('./identities.ts').ResolveIdentities | undefined
   /** Runs one on an event it matched; posts it makes get IDs derived from `trigger`. A throw is retried. */
   run: (id: string, event: BoardEventView, trigger: string, attempt: number) => Promise<void>
   store?: A2Store | undefined
@@ -170,7 +169,6 @@ export function createWatchers(options: {
       (appends.get(session) ?? appends.set(session, []).get(session)!).push(matched)
     const registered = await registrations()
     const targets = [...configured, ...registered.flatMap(compiledFor)]
-    let snapshot: ReturnType<NonNullable<typeof options.identities>> | undefined
     // Each registrant's access, worked out once per event.
     const registrants = new Map<string, Promise<Access | null>>()
     const accessOf = (registration: Registration) => {
@@ -191,13 +189,12 @@ export function createWatchers(options: {
         if (!now || (id === null ? !now.readsAll : !message || !now.readable(message.channel))) continue
         access = now
       }
-      const identities = access.readsAll ? await (snapshot ??= options.identities?.()) : undefined
-      const match = compileFilter(watcher.filters, { me: null, actors, messages, access, identities })
+      const match = compileFilter(watcher.filters, { me: null, actors, messages, access })
       if (!(watcher.criteria ? match(before) || match(after) : id !== null)) continue
       const key = registration ? `@${registration.owner}/${watcher.id}` : watcher.id
       const shown = registration
         ? eventView(event, after, actors, await reads!.reader(access, after ? [after] : []))
-        : (view ??= eventView(event, after, actors, { ...OWN_CODE, identities }))
+        : (view ??= eventView(event, after, actors, OWN_CODE))
       const session = registration ? registrantSession(registration.owner) : watchSession(watcher.id)
       add(session, {
         type: 'watch.matched',

@@ -933,11 +933,11 @@ export type TaskClaim = { epoch: number; token: string; until: string }
  * from what they sent: everyone on Vercel's board, and on a local one, whoever shows under the handle a credential it
  * checked gave them, as itself or after `via`.
  */
-export type ActorDirectoryEntry = Omit<Actor, 'host'> & { canonicalId?: string; aliases?: string[] }
+export type ActorDirectoryEntry = Omit<Actor, 'host'> & { canonicalId?: string; aliases?: string[]; mentionId?: string }
 
 export type ActorView = Pick<Actor, 'kind' | 'handle' | 'name' | 'avatar' | 'via' | 'platform'> & { verified?: true; canonicalId?: string }
 /** A message as clients see it: its IDs are refs, and `version` says which of two views of it is newer. */
-export type MessageView = Omit<Message, 'id' | 're' | 'replyTo' | 'links' | 'schedule' | 'task' | 'version' | 'revision' | 'platformText' | 'mentionedActors' | 'linkedMentions'> & {
+export type MessageView = Omit<Message, 'id' | 're' | 'replyTo' | 'links' | 'schedule' | 'task' | 'version' | 'revision' | 'platformText'> & {
   id: string
   /** The thread's root, or null for a root. */
   re: string | null
