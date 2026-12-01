@@ -29,7 +29,7 @@ async function verifiedGoogleUser(
 }
 
 export type GoogleLinkOptions = { clientId: string; clientSecret: string; domain: string; fetch?: typeof fetch; key?: JWTVerifyGetKey }
-type Pending = { session: string; principal: string; verifier: string; nonce: string; until: number }
+type Pending = { session: string; principal: string; verifier: string; nonce: string; until: number; returnTo?: string }
 const LINK_MS = 10 * 60 * 1000
 
 export function googleLink(options: GoogleLinkOptions, redirectUri: string) {
@@ -37,8 +37,30 @@ export function googleLink(options: GoogleLinkOptions, redirectUri: string) {
   const request = options.fetch ?? fetch
   const domain = options.domain.toLowerCase()
   const random = () => randomBytes(32).toString('base64url')
+
+  async function verify(params: URLSearchParams, expected: Pending) {
+    const code = params.get('code')
+    if (!code || params.has('error')) return null
+    try {
+      const response = await request('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+        body: new URLSearchParams({
+          client_id: options.clientId, client_secret: options.clientSecret, redirect_uri: redirectUri,
+          grant_type: 'authorization_code', code_verifier: expected.verifier, code,
+        }),
+      })
+      if (!response.ok) return null
+      const tokens = record(await response.json())
+      return verifiedGoogleUser(tokens?.id_token, options.clientId, domain, options.key, expected.nonce)
+    } catch {
+      return null
+    }
+  }
+
   return {
-    start(session: string, principal: string) {
+    start(session: string, principal: string, silent?: { email: string; returnTo: string }) {
       const now = Date.now()
       for (const [id, link] of pending) {
         if (link.until <= now || link.session === session) pending.delete(id)
@@ -47,12 +69,13 @@ export function googleLink(options: GoogleLinkOptions, redirectUri: string) {
       const state = random()
       const nonce = random()
       const verifier = random()
-      pending.set(state, { session, principal, verifier, nonce, until: now + LINK_MS })
+      pending.set(state, { session, principal, verifier, nonce, until: now + LINK_MS, returnTo: silent?.returnTo })
       const url = new URL('https://accounts.google.com/o/oauth2/v2/auth')
       url.search = new URLSearchParams({
         client_id: options.clientId, redirect_uri: redirectUri, response_type: 'code', scope: 'openid email',
         state, nonce, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
-        hd: domain, prompt: 'select_account',
+        hd: domain,
+        ...(silent ? { prompt: 'none', login_hint: silent.email } : { prompt: 'select_account' }),
       }).toString()
       return url
     },
@@ -61,24 +84,8 @@ export function googleLink(options: GoogleLinkOptions, redirectUri: string) {
       const expected = pending.get(state)
       if (expected?.session !== session || expected.principal !== principal) return null
       pending.delete(state)
-      const code = url.searchParams.get('code')
-      if (!code || expected.until < Date.now() || url.searchParams.has('error')) return null
-      try {
-        const response = await request('https://oauth2.googleapis.com/token', {
-          method: 'POST',
-          redirect: 'error',
-          signal: AbortSignal.timeout(15_000),
-          body: new URLSearchParams({
-            client_id: options.clientId, client_secret: options.clientSecret, redirect_uri: redirectUri,
-            grant_type: 'authorization_code', code_verifier: expected.verifier, code,
-          }),
-        })
-        if (!response.ok) return null
-        const tokens = record(await response.json())
-        return verifiedGoogleUser(tokens?.id_token, options.clientId, domain, options.key, expected.nonce)
-      } catch {
-        return null
-      }
+      if (expected.until < Date.now()) return null
+      return { verified: await verify(url.searchParams, expected), returnTo: expected.returnTo }
     },
   }
 }

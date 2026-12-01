@@ -26,14 +26,14 @@ const SUB = /^user_[A-Za-z0-9]{1,100}$/
  * email, so after verifying it this reads the person's profile from userinfo, with the same token,
  * and keeps it until the token expires.
  */
-export function authkitPeople(options: PeopleOptions): Authenticate {
+export function authkitPeople(options: PeopleOptions) {
   const jwks = options.jwks ?? createRemoteJWKSet(new URL('/oauth2/jwks', options.issuer))
   const userinfo = new URL('/oauth2/userinfo', options.issuer)
   const request = options.fetch ?? fetch
   const domain = `@${options.domain.toLowerCase()}`
-  const known = new Map<string, { principal: HostPrincipal; until: number }>()
+  const known = new Map<string, { principal: HostPrincipal; email: string | null; until: number }>()
 
-  return async ({ credential }) => {
+  const authenticate: Authenticate = async ({ credential }) => {
     if (credential === null) return null
     let issuer: unknown
     try {
@@ -81,11 +81,20 @@ export function authkitPeople(options: PeopleOptions): Authenticate {
       id, kind: 'person', handle: email.slice(0, -domain.length),
       ...(typeof profile.name === 'string' ? { name: profile.name } : {}),
     }
-    const observed = await options.observe?.(id, emailAddress(email), principal.handle)
+    const address = emailAddress(email)
+    const observed = await options.observe?.(id, address, principal.handle)
     if (observed !== false) {
       for (const [token, entry] of known) if (entry.until <= Date.now()) known.delete(token)
-      known.set(credential, { principal, until: exp * 1000 })
+      known.set(credential, { principal, email: address, until: exp * 1000 })
     }
     return principal
+  }
+
+  return {
+    authenticate,
+    verifiedEmail(credential: string) {
+      const cached = known.get(credential)
+      return cached && cached.until > Date.now() ? cached.email : null
+    },
   }
 }

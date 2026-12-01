@@ -5,6 +5,7 @@ import * as boardLocal from '@vercel/board/backend-local'
 import { DIRECTORY_MAX_AGE, domainOf, gitlabDirectorySource, isGoogleSubject, readDirectory, type GitLabDirectory } from './directory.ts'
 
 const GOOGLE_PROOF_MAX_AGE = 30 * 24 * 60 * 60 * 1000
+const GOOGLE_PROOF_RENEWAL_WINDOW = 7 * 24 * 60 * 60 * 1000
 
 type BindingStatus = 'pending' | 'linked' | 'quarantined'
 type Person = { id: string; handle: string; email: string | null; subject: string | null; oauth_proof_at: number | null; status: BindingStatus }
@@ -255,6 +256,11 @@ export function createIdentityDb(options: IdentityOptions) {
       })
     },
     linkGoogle,
+    shouldLinkGoogle(id: string, email: string) {
+      const current = person(id)
+      if (current?.email !== email || current.status === 'quarantined') return false
+      return current.oauth_proof_at === null || current.oauth_proof_at + GOOGLE_PROOF_MAX_AGE <= now() + GOOGLE_PROOF_RENEWAL_WINDOW
+    },
     googleLinked(id: string) {
       return currentProof(person(id), now())
     },

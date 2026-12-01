@@ -16,7 +16,7 @@ export type BrowserOptions = {
   clientId?: string
   label?: string
   fetch?: typeof fetch
-  googleChat?: { identities: IdentityDb; options: GoogleLinkOptions }
+  googleChat?: { identities: IdentityDb; options: GoogleLinkOptions; verifiedEmail: (credential: string) => string | null }
 }
 
 type Tokens = {
@@ -266,7 +266,7 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
     for (const [id, session] of sessions) if (session.endsAt <= Date.now()) end(id)
   }
 
-  async function signedInAs(code: string, pending: Pending): Promise<Refusal | (Tokens & { access_token: string })> {
+  async function signedInAs(code: string, pending: Pending): Promise<Refusal | (Tokens & { access_token: string; principal: string })> {
     const body = { grant_type: 'authorization_code', code, redirect_uri: redirectUri, client_id: pending.clientId, code_verifier: pending.verifier }
     const exchanged = await exchange(body).catch(() => null)
     if (exchanged === null) return { status: 502, why: "AuthKit didn't answer. Sign in again." }
@@ -275,7 +275,10 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
     if (!response.ok || !tokens.access_token)
       return { status: 502, why: `AuthKit didn't issue a token: ${tokens.error_description ?? tokens.error ?? response.status}` }
     const me = await options.serve(new Request(`${api}/me`, { headers: { authorization: `Bearer ${tokens.access_token}` } }))
-    if (me.ok) return { ...tokens, access_token: tokens.access_token }
+    if (me.ok) {
+      const { principal } = await me.json() as { principal: string }
+      return { ...tokens, access_token: tokens.access_token, principal }
+    }
     const said = ((await me.json().catch(() => null)) as { error?: { message?: string } } | null)?.error?.message
     if (me.status === 401 || me.status === 403) return { status: me.status, why: said ?? `The board refused the sign-in (${me.status}).` }
     return { status: 502, why: `The board couldn't check your account (${said ?? me.status}). Sign in again.` }
@@ -312,7 +315,11 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
     sessions.set(id, session)
     armDeadline(id, session)
     headers.append('set-cookie', cookie(sessionCookie, id, SESSION_MS / 1000))
-    for (const [name, value] of Object.entries({ ...NO_STORE, location: pending.to })) headers.set(name, value)
+    const email = options.googleChat?.verifiedEmail(tokens.access_token)
+    const silent = email && options.googleChat?.identities.shouldLinkGoogle(tokens.principal, email)
+      ? google?.start(id, tokens.principal, { email, returnTo: pending.to })
+      : null
+    for (const [name, value] of Object.entries({ ...NO_STORE, location: silent?.href ?? pending.to })) headers.set(name, value)
     return new Response(null, { status: 303, headers })
   }
 
@@ -392,15 +399,19 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
     const error = (text: string) => `<p class="account-error" role="alert">${text}</p>`
     const quarantine = 'Your Google link was quarantined after an account conflict. Ask a board administrator for help.'
     if (url.pathname === CHAT_CALLBACK) {
-      const verified = await google.complete(url, signedIn.id, principal)
-      if (!verified || signedIn.session.ended.signal.aborted || signedIn.session.endsAt <= Date.now()
-          || !identities.linkGoogle(principal, verified.subject, verified.email)) {
-        const { status } = await identities.accountLinks(principal)
-        if (status === 'quarantined') return page(400, error(quarantine))
-        return page(400, error('Choose the Google account with the same verified email as your board account.') + action())
+      const completed = await google.complete(url, signedIn.id, principal)
+      const verified = completed?.verified
+      const linked = verified && !signedIn.session.ended.signal.aborted && signedIn.session.endsAt > Date.now()
+        && identities.linkGoogle(principal, verified.subject, verified.email)
+      if (completed?.returnTo !== undefined)
+        return new Response(null, { status: 303, headers: { ...NO_STORE, location: completed.returnTo } })
+      if (linked) {
+        signedIn.session.googleLinked = principal
+        return new Response(null, { status: 303, headers: { ...NO_STORE, location: '/' } })
       }
-      signedIn.session.googleLinked = principal
-      return new Response(null, { status: 303, headers: { ...NO_STORE, location: '/' } })
+      const { status } = await identities.accountLinks(principal)
+      if (status === 'quarantined') return page(400, error(quarantine))
+      return page(400, error('Choose the Google account with the same verified email as your board account.') + action())
     }
     if (request.method === 'POST') {
       if (request.headers.get('origin') !== origin) return json(403, 'forbidden', "link Google from the board's own page")

@@ -343,18 +343,24 @@ Create a confidential Google OAuth web client with redirect URI
 `client-secret` of a Kubernetes Secret and set
 `identity.googleChat.clientId` and `identity.googleChat.clientSecretName`.
 Outside the chart, use `GOOGLE_CHAT_LINK_CLIENT_ID` and
-`GOOGLE_CHAT_LINK_CLIENT_SECRET`. Signed-in users follow the link prompt or open
-**Settings → Google account**
-and select the Google account with their Board email. Board returns them to the
-inspector with a **Google account linked** confirmation. The settings page shows
+`GOOGLE_CHAT_LINK_CLIENT_SECRET`. After browser sign-in, Board tries once to
+verify the Google account using the existing Google session in that browser.
+Google must verify the same email as AuthKit. Board tries when there is no
+current proof or when the proof expires within seven days. The user returns
+to the page they opened before signing in.
+
+If Google needs interaction, follow the link prompt or open
+**Settings → Google account** and select the Google account with the same
+verified email. Board returns users who link manually to the inspector with a
+**Google account linked** confirmation. The settings page shows
 their Google email, GitLab and Google Chat status, and renewal date. If Board
 has yet to see their Chat account, they can mention the app in a synced space.
 The link uses state,
 nonce and PKCE. Board retains the verified subject and email and discards the
 Google tokens.
 
-Google verification expires after 30 days. Use **Renew Google link** in settings
-to verify the same Google account again. Expired bindings use source attribution and filters.
+Google verification expires after 30 days. You can also use **Renew Google link**
+in settings to verify the same Google account again. Expired bindings use source attribution and filters.
 Selecting an unrelated Google account leaves the existing link in place. If
 Google verifies the same email with a different subject while the original
 proof is valid, Board quarantines the old binding.
