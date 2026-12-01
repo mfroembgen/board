@@ -543,7 +543,7 @@ const shownTo = (shown: MessageView, access: Access, sent: string): MessageView 
 
 /** The writer, as the reader of the view its write returns. Only a link to a board message needs a lookup. */
 async function readerFor(ctx: WriteContext, access: Access, message: Message): Promise<Reader> {
-  return { ...await ctx.reads.reader(access, [message]), identities: await resolveIdentities(access, ctx.identities) }
+  return { ...await ctx.reads.reader(access, [message]), ...await resolveIdentities(access, ctx.identities) }
 }
 
 /**

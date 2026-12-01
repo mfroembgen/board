@@ -207,7 +207,7 @@ export function createTasks(options: { store?: A2Store | undefined; scheduler?: 
     const { state: actors } = await ctx.session.state(actorsReducer)
     const { access } = identity.principal
     const reader = await ctx.reads.reader(access, [message])
-    return view(message, actors, { ...reader, identities: await resolveIdentities(access, ctx.identities) })
+    return view(message, actors, { ...reader, ...await resolveIdentities(access, ctx.identities) })
   }
 
   /**
@@ -610,11 +610,11 @@ export function createTasks(options: { store?: A2Store | undefined; scheduler?: 
       const ctx = writes()
       const { principal, actor } = identity
       const { state: actors } = await ctx.session.state(actorsReducer)
-      const identities = await resolveIdentities(principal.access, ctx.identities)
+      const evidence = await resolveIdentities(principal.access, ctx.identities)
       const wanted = query.state ?? 'open'
       // A claim whose lease ran out still wears `claimed`: what's ready is looked for among both.
       const states: readonly TaskState[] | null = wanted === 'all' ? null : wanted === 'open' ? OPEN_TASK_STATES : wanted === 'ready' ? ['ready', 'claimed'] : [wanted]
-      const base = toMessageFilter({ ...(query.channel !== undefined ? { channel: query.channel } : {}), ...(query.by !== undefined ? { by: query.by } : {}), ...(query.label ? { label: query.label } : {}) }, { me: actor, actors, access: principal.access, identities })
+      const base = toMessageFilter({ ...(query.channel !== undefined ? { channel: query.channel } : {}), ...(query.by !== undefined ? { by: query.by } : {}), ...(query.label ? { label: query.label } : {}) }, { me: actor, actors, access: principal.access, ...evidence })
       const { filter, through } = await within({ ...base, labels: [...(base.labels ?? []), { key: TASK_LABEL, values: states }] }, principal.access, 'read')
       const owners = query.owner === undefined ? null : await named(query.owner)
       const assignees = query.for === undefined ? null : await named(query.for)
@@ -651,7 +651,7 @@ export function createTasks(options: { store?: A2Store | undefined; scheduler?: 
       // The last active: a sort keeps ties as they came, in the order they were made.
       const activeAt = (t: ThreadSummary) => (t.last ?? t.root).createdAt
       const kept = query.latest ? found.sort((a, b) => activeAt(a).localeCompare(activeAt(b))).slice(-limit) : found
-      const reader = { ...await ctx.reads.reader(principal.access, kept.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), identities }
+      const reader = { ...await ctx.reads.reader(principal.access, kept.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), ...evidence }
       return {
         tasks: kept.map((t) => ({ message: view(t.root, actors, reader), replies: t.replies, last: t.last && view(t.last, actors, reader) })),
         cursor: ref(cursor),

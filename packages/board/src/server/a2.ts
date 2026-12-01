@@ -297,7 +297,13 @@ function build(options: A2Options, binding: BoardBinding) {
   })
   const session = server.session(BOARD_SESSION)
   const reads = createReads(store.tables, session, projection)
-  const writes: WriteContext = { session, reads, identities: options.identities }
+  const resolve = options.identities
+  const localIdentities: ResolveIdentities | undefined = resolve && (async () => {
+    const { byOwner } = await registry.state()
+    if (Object.values(byOwner).some(({ sync }) => sync.length > 0)) return undefined
+    return resolve()
+  })
+  const writes: WriteContext = { session, reads, identities: localIdentities }
 
   /** Sync's inbound: each platform event board()'s sync pushed here, one platform thread at a time. */
   const inbound = consumer({
@@ -462,7 +468,7 @@ function build(options: A2Options, binding: BoardBinding) {
   }
 
   const identitiesFor = (caller: Caller, access: Access) =>
-    resolveIdentities(access, ownSync(caller) ? undefined : options.identities)
+    resolveIdentities(access, ownSync(caller) ? undefined : localIdentities)
 
   function sourceActors(state: ActorsState, visible: Set<string> | null, wanted: Set<string> | null) {
     return (wanted ? [...wanted].flatMap((id) => (Object.hasOwn(state.byId, id) ? [state.byId[id]!] : [])) : Object.values(state.byId))
@@ -479,8 +485,6 @@ function build(options: A2Options, binding: BoardBinding) {
     const { principal, actor } = await identityOf(caller)
     const { access } = principal
     const { state, index } = await session.state(actorsReducer)
-    if (access.readsAll && options.identities && !ownSync(caller) && !await identitiesFor(caller, access))
-      return { actors: [], cursor: ref(index) }
     const visible = access.readsAll ? null : await actorsIn(access)
     visible?.add(actor.id)
     return { actors: sourceActors(state, visible, null), cursor: ref(index) }
@@ -539,7 +543,7 @@ function build(options: A2Options, binding: BoardBinding) {
       // A reader of every channel sees everyone; anyone else, who wrote, was mentioned by ID, or reacted where they read, and themselves.
       const visible = principal.access.readsAll ? null : await actorsIn(principal.access)
       visible?.add(actor.id)
-      const identities = await identitiesFor(caller, principal.access)
+      const { identities } = await identitiesFor(caller, principal.access)
       const wanted = only ? new Set(only) : null
       if (identities) {
         const actors = directory(state, identities, wanted).map((actor) => {
@@ -559,7 +563,7 @@ function build(options: A2Options, binding: BoardBinding) {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         limit,
       })
-      const reader = { ...await reads.reader(principal.access, messages), identities: await identitiesFor(caller, principal.access) }
+      const reader = { ...await reads.reader(principal.access, messages), ...await identitiesFor(caller, principal.access) }
       // A page after a cursor that its limit cut short stops at its last message, so reading on from its cursor
       // reaches the rest; any other has all there is, up to where the board is now.
       const stopped = query.after !== undefined && messages.length === limit ? messages.at(-1)!.id : position
@@ -569,14 +573,14 @@ function build(options: A2Options, binding: BoardBinding) {
       const { principal, actor } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
       const { access } = principal
-      const identities = await identitiesFor(caller, access)
-      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, identities }), access)
+      const identity = await identitiesFor(caller, access)
+      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, ...identity }), access)
       const { threads, position, older } = await reads.threads(filter, {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         ...(query.before !== undefined ? { before: olderAt(query.before) } : {}),
         limit: query.limit ?? 50,
       })
-      const reader = { ...await reads.reader(access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), identities }
+      const reader = { ...await reads.reader(access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), ...identity }
       return {
         threads: threads.map((t) => ({ message: view(t.root, actors, reader), replies: t.replies, last: t.last && view(t.last, actors, reader) })),
         cursor: ref(Math.min(position, through)),
@@ -595,7 +599,7 @@ function build(options: A2Options, binding: BoardBinding) {
       if (from === -1) throw new HttpError(400, 'invalid_request', `after: ${after} isn't a message of this thread`)
       const rest = all.slice(from)
       const replies = limit === undefined ? rest : after === undefined ? rest.slice(-limit) : rest.slice(0, limit)
-      const reader = { ...await reads.reader(principal.access, messages), identities: await identitiesFor(caller, principal.access) }
+      const reader = { ...await reads.reader(principal.access, messages), ...await identitiesFor(caller, principal.access) }
       return {
         message: view(root!, actors, reader),
         replies: replies.map((reply) => view(reply, actors, reader)),
@@ -853,9 +857,10 @@ function build(options: A2Options, binding: BoardBinding) {
       const after = query.after !== undefined ? cursorAt(query.after) : undefined
       const { state: actors } = await session.state(actorsReducer)
       const { access } = principal
-      const identities = await identitiesFor(caller, access)
+      const identity = await identitiesFor(caller, access)
       const viewer = principal.kind === 'person' ? { id: principal.id, handle: principal.handle } : undefined
-      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, identities }
+      const refreshIdentity = localIdentities && access.readsAll && !ownSync(caller) ? () => identitiesFor(caller, access) : undefined
+      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, ...identity, refreshIdentity }
       const { events, cursor } = query.last !== undefined ? await lastFeed(feed, query.last, signal) : await pollFeed(feed, (query.wait ?? 0) * 1000, signal)
       return { events, cursor: ref(cursor) }
     },

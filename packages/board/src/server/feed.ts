@@ -1,4 +1,4 @@
-import { directory, displayActor, type IdentitySnapshot } from './identities.ts'
+import { directory, displayActor, type IdentityEvidence, type IdentitySnapshot } from './identities.ts'
 import { carried } from './carried.ts'
 import type { z } from 'zod'
 import type { ActorView, Filters, LinkView, MessageView, BoardEventView, TaskView } from '../api/routes.ts'
@@ -57,7 +57,7 @@ export function viaOfRecord(actor: Pick<Actor, 'id' | 'handle' | 'via'>): Via | 
  * can't read shows nothing of it. `channelOf` says where a linked message is,
  * for a reader that can't read every channel.
  */
-export type Reader = { access: Access; channelOf: (message: number) => string | undefined; identities?: IdentitySnapshot | undefined }
+export type Reader = IdentityEvidence & { access: Access; channelOf: (message: number) => string | undefined }
 
 /** The board's own code, which reads every channel: it needs no messages to say so. */
 export const OWN_CODE: Reader = { access: FULL_ACCESS, channelOf: () => undefined }
@@ -148,6 +148,7 @@ export function view(message: Message, actors: ActorsState, reader: Reader): Mes
       Object.entries(message.reactions).map(([emoji, ids]) => [emoji, [...ids]]),
     ),
     author: actorView(actors, message.by.actor, reader.identities),
+    ...(reader.identityAsOf === undefined ? {} : { identityAsOf: reader.identityAsOf }),
     // Written on the board, so checked when it was: what a sync brought in, a whole message or an
     // edit of one, is a platform's text.
     blocks: message.from === null && !platformText ? blocksIn(message.text) : [],
@@ -186,11 +187,10 @@ function authorOf(value: string, context: IdentityFilter): { actors: Set<string>
 /** The caller, as `--mentions me` names them: their actor ID and handle. */
 export type Me = { id: string; handle: string }
 
-export type IdentityFilter = {
+export type IdentityFilter = IdentityEvidence & {
   me: Me | null
   actors: ActorsState
   access: Access
-  identities?: IdentitySnapshot | undefined
 }
 
 function matchingActors(value: string, context: IdentityFilter) {
@@ -216,7 +216,7 @@ function matchingActors(value: string, context: IdentityFilter) {
 function linkedMentionTerms(id: string, identities: IdentitySnapshot | undefined, actors: ActorsState): string[] {
   const person = identities?.person(id)
   if (!person || person.actor.id !== id) return []
-  return [...meTerms(person.actor), ...person.accounts.flatMap(({ id }) => meTerms({ id, handle: own(actors.byId, id)?.handle }))]
+  return [...meTerms(person.actor), ...person.accounts.flatMap(({ id, handle }) => meTerms({ id, handle: handle ?? own(actors.byId, id)?.handle }))]
 }
 
 /**
@@ -427,10 +427,11 @@ export class FeedProjection {
   private readonly loaded = new Set<number>()
   private readonly reads: BoardReads
   readonly actors: ActorsState
-  private readonly match: (message: Message | undefined) => boolean
+  private match: (message: Message | undefined) => boolean
   private readonly criteria: boolean
   private readonly all: boolean
   private readonly options: FeedOptions
+  private identity: IdentityEvidence
   private readonly access: Access
   /** Where each board message a view links to lives, for a reader that can't read every channel. */
   private readonly linked = new Map<number, string | undefined>()
@@ -440,9 +441,18 @@ export class FeedProjection {
     this.actors = options.actors
     this.access = options.access
     this.options = options
+    this.identity = { identities: options.identities, identityAsOf: options.identityAsOf }
     this.match = compileFilter(options.filters, { ...options, messages: this.messages })
     this.criteria = hasCriteria(options.filters)
     this.all = options.all
+  }
+
+  async refreshIdentity() {
+    if (!this.options.refreshIdentity) return
+    const evidence = await this.options.refreshIdentity()
+    if (evidence.identities !== this.identity.identities && this.criteria)
+      this.match = compileFilter(this.options.filters, { ...this.options, ...evidence, messages: this.messages })
+    this.identity = evidence
   }
 
   /** Loads what `events` touch, all as of `index`, in two queries rather than two per event. */
@@ -479,7 +489,7 @@ export class FeedProjection {
     await this.loadLinked([...(after?.links ?? []), ...((event.payload as { links?: Link[] }).links ?? [])], event.index, signal)
     const reader: Reader = {
       access: this.access,
-      identities: this.options.identities,
+      ...this.identity,
       channelOf: (message) => this.messages.byId[message]?.channel ?? this.linked.get(message),
     }
     const view = eventView(event, after, this.actors, reader)
@@ -534,6 +544,7 @@ export type FeedOptions = IdentityFilter & {
   filters: ParsedFilters
   all: boolean
   viewer?: Me | undefined
+  refreshIdentity?: (() => Promise<IdentityEvidence>) | undefined
 }
 
 /** Where a feed starts: `after`, or the head when it's omitted or past it. */
@@ -592,7 +603,7 @@ async function asNow(options: FeedOptions, events: BoardEventView[], head: numbe
     if (id === null || !event.message) return [event]
     const current = now.get(id)
     if (!current || !options.access.readable(current.channel)) return []
-    const message = view(current, options.actors, { ...reader, identities: options.identities })
+    const message = view(current, options.actors, { ...reader, identities: options.identities, identityAsOf: options.identityAsOf })
     if (byWords && (message.deleted || message.text !== event.message.text)) return []
     const payload: Record<string, unknown> = { ...(event.payload as Record<string, unknown>) }
     for (const key of CONTENT) {
@@ -637,6 +648,7 @@ export async function pollFeed(
     while (true) {
       const next = await nextOrAbort(iterator, until)
       if (next === null || next.done) return { events, cursor }
+      await feed.refreshIdentity()
       const item = await feed.step(next.value as BoardEvent, until)
       cursor = item.index
       if (item.view) {

@@ -4,7 +4,7 @@ import { own } from '../contract/own.ts'
 import { actorParts } from '../contract/profiles.ts'
 import type { Access } from './access.ts'
 
-export type LinkedAccount = { id: string }
+export type LinkedAccount = { id: string; handle?: string }
 
 export type LinkedPerson = {
   actor: Pick<Actor, 'id' | 'handle' | 'name' | 'avatar'>
@@ -27,14 +27,20 @@ export class IdentitySnapshot {
   }
 }
 
-export type ResolveIdentities = () => IdentitySnapshot | Promise<IdentitySnapshot>
+export type ResolveIdentities = () => IdentitySnapshot | undefined | Promise<IdentitySnapshot | undefined>
 
-export async function resolveIdentities(access: Access, resolve?: ResolveIdentities): Promise<IdentitySnapshot | undefined> {
-  if (!access.readsAll) return undefined
+export type IdentityEvidence = { identities?: IdentitySnapshot | undefined; identityAsOf?: number | undefined }
+
+let latestObservation = 0
+
+export async function resolveIdentities(access: Access, resolve?: ResolveIdentities): Promise<IdentityEvidence> {
+  if (!access.readsAll || !resolve) return {}
+  const identityAsOf = Math.max(performance.timeOrigin + performance.now(), latestObservation + 0.001)
+  latestObservation = identityAsOf
   try {
-    return await resolve?.()
+    return { identities: await resolve(), identityAsOf }
   } catch {
-    return undefined
+    return { identities: undefined, identityAsOf }
   }
 }
 
@@ -59,12 +65,13 @@ export function directory(actors: ActorsState, identities: IdentitySnapshot, onl
       entries.set(actor.id, displayActor(actor, actor.id, identities))
     }
     if (entries.has(id) || (only && !only.has(id))) continue
-    const sources = person.accounts.flatMap(({ id }) => own(actors.byId, id) ?? []).sort((a, b) => a.id.localeCompare(b.id))
-    const aliases = [...new Set(sources.map((source) => source.handle))].filter((alias) => alias !== handle).sort()
+    const aliases = [...new Set(person.accounts.flatMap((account) => {
+      const alias = account.handle ?? own(actors.byId, account.id)?.handle
+      return alias && alias !== handle ? [alias] : []
+    }))].sort()
     const { host: _canonicalHost, ...known } = own(actors.byId, id) ?? {}
     const entry: ActorDirectoryEntry = { ...known, ...person.actor, kind: 'person', canonicalId: id }
     if (aliases.length) entry.aliases = aliases
-    if (sources[0]) entry.mentionId = sources[0].id
     entries.set(id, entry)
   }
   return [...entries.values()]

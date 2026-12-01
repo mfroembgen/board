@@ -933,7 +933,7 @@ export type TaskClaim = { epoch: number; token: string; until: string }
  * from what they sent: everyone on Vercel's board, and on a local one, whoever shows under the handle a credential it
  * checked gave them, as itself or after `via`.
  */
-export type ActorDirectoryEntry = Omit<Actor, 'host'> & { canonicalId?: string; aliases?: string[]; mentionId?: string }
+export type ActorDirectoryEntry = Omit<Actor, 'host'> & { canonicalId?: string; aliases?: string[] }
 
 export type ActorView = Pick<Actor, 'kind' | 'handle' | 'name' | 'avatar' | 'via' | 'platform'> & { verified?: true; canonicalId?: string }
 /** A message as clients see it: its IDs are refs, and `version` says which of two views of it is newer. */
@@ -956,6 +956,7 @@ export type MessageView = Omit<Message, 'id' | 're' | 'replyTo' | 'links' | 'sch
   /** Set on a root that's a task. */
   task?: TaskView
   author: ActorView | null
+  identityAsOf?: number
   /**
    * The data its text carries, in order: each fence that names a schema (```json#sandbox@1), which
    * the board checked against that schema when the message was written. A message a sync brought
