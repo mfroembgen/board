@@ -149,17 +149,20 @@ export function apply(message: MessageView, op: Op, me: string, now: string): Me
 }
 
 // #region guide inspector/merge.ts
-/**
- * Takes in views of messages, keeping the newer of each. A message's `version` grows with every
- * change to it, so of two views the higher is newer, whatever order they arrive in: a snapshot
- * that lands after the event that outdated it changes nothing.
- */
 export function newest(known: Record<string, MessageView>, views: MessageView[]): Record<string, MessageView> {
   let next = known
   for (const view of views) {
-    if ((next[view.id]?.version ?? -1) > view.version) continue
+    const current = next[view.id]
+    let message = view
+    if (current) {
+      message = current.version > view.version ? current : view
+      const identityDelta = (view.identityAsOf ?? 0) - (current.identityAsOf ?? 0)
+      const attribution = identityDelta === 0 ? message : identityDelta > 0 ? view : current
+      if (message !== attribution) message = { ...message, author: attribution.author, identityAsOf: attribution.identityAsOf }
+      if (message === current) continue
+    }
     if (next === known) next = { ...known }
-    next[view.id] = view
+    next[view.id] = message
   }
   return next
 }
@@ -171,9 +174,9 @@ export function merge(state: State, views: MessageView[]): State {
   if (messages === state.messages) return state
   let ops = state.ops
   let claims = state.claims
-  for (const view of views) {
-    // An older view changed nothing.
-    if (messages[view.id] !== view) continue
+  for (const { id } of views) {
+    const view = messages[id]
+    if (!view || view === state.messages[id]) continue
     // A claim is over once the board shows the task released, settled, held, or claimed again.
     const claim = claims[view.id]
     if (claim && !(view.task?.state === 'claimed' && view.task.epoch === claim.epoch)) {
@@ -345,7 +348,7 @@ export function shown(state: State, id: string, now = new Date().toISOString()):
   let out = message
   for (const { op } of state.ops[id] ?? []) out = apply(out, op, state.me?.actor ?? '', now)
   const actor = state.actors[message.by.actor]
-  if (!actor || out.author?.canonicalId || (out.author && actor.canonicalId)) return out
+  if (!actor || out.author?.canonicalId || actor.canonicalId) return out
   const via = actor.via ?? out.author?.via
   const platform = actor.platform ?? out.author?.platform
   return { ...out, author: { ...actor, ...(via ? { via } : {}), ...(platform ? { platform } : {}) } }

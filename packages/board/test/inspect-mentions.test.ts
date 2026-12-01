@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { BoardEventView, MessageView } from '../src/api/routes.ts'
 import * as store from '../src/inspect/app/store.ts'
-import { mentionAccount, mentionChoices, mentionQuery, mentionText, sourceMentionText } from '../src/inspect/app/mention-completion.ts'
+import { mentionAccount, mentionChoices, mentionQuery, mentionText } from '../src/inspect/app/mention-completion.ts'
 import { notice } from '../src/inspect/app/words.ts'
 
 const ME = { actor: 'vercel:user:u_julian', handle: 'julian' }
@@ -159,15 +159,21 @@ it.each(['100. sample\n     @ada', '- sample\n  ```\n  @code\n  ```\n  @ada'])('
   expect(mentionQuery(text, text.length, text.length)?.text).toBe('ada')
 })
 
-it('shows a fresh source author after the link is quarantined', () => {
+it('orders author projections separately from edits on the same message', () => {
   const actor = 'gitlab:user:12'
   const raw = { kind: 'external' as const, handle: 'old-name', name: 'Old Name', avatar: null }
   const author = { ...raw, handle: 'ada', name: 'Ada Rivera', canonicalId: ADA }
-  const linked = message(1, 'hello', { by: { actor, principal: actor, profile: null }, author })
+  const linked = message(1, 'hello', { by: { actor, principal: actor, profile: null }, author, identityAsOf: 10 })
   const state = store.merge({ ...store.initialState, actors: { [actor]: author } }, [linked])
-  const refreshed = store.merge(state, [{ ...linked, author: raw }])
-  const delayed = store.merge(refreshed, [{ ...linked, id: '2', version: 2 }])
+  const refreshed = store.merge(state, [{ ...linked, author: raw, identityAsOf: 20 }])
+  const delayed = store.merge(refreshed, [linked])
   expect(store.shown(delayed, linked.id)?.author).toEqual(raw)
+  const edited = { ...linked, version: 2, revision: 2, text: 'edited' }
+  const afterEdit = store.merge(delayed, [edited])
+  expect(store.shown(afterEdit, linked.id)).toMatchObject({ version: 2, text: 'edited', author: raw })
+  expect(store.shown(afterEdit, linked.id)?.author).not.toHaveProperty('canonicalId')
+  const relinked = store.merge(afterEdit, [{ ...linked, identityAsOf: 30 }])
+  expect(store.shown(relinked, linked.id)).toMatchObject({ version: 2, text: 'edited', author })
 })
 
 it('leaves a boundary before typing another word after a completion', () => {
@@ -177,11 +183,18 @@ it('leaves a boundary before typing another word after a completion', () => {
   expect(completed + 'smith').toBe(`Ask @[${ADA}] smith`)
 })
 
-it('inserts the canonical actor in the draft and sends a source actor in shared text', () => {
-  const source = 'gitlab:user:12'
-  const completed = `Ask ${mentionText('Ask @ada', 8, ADA)}`
-  expect(completed).toBe(`Ask @[${ADA}] `)
-  expect(sourceMentionText(completed, { [ADA]: source })).toBe(`Ask @[${source}] `)
+it('completes linked people with their board actor and unlinked accounts with their source actor', () => {
+  const people = [
+    { id: ADA, canonicalId: ADA, kind: 'person' as const, handle: 'ada', name: 'Ada', avatar: null, aliases: ['source-ada'] },
+    { id: 'gitlab:user:12', kind: 'external' as const, handle: 'pat', name: 'Pat', avatar: null },
+  ]
+  for (const [handle, id] of [['source-ada', ADA], ['pat', 'gitlab:user:12']]) {
+    const draft = `See \`@[${ADA}]\` and @${handle}`
+    const query = mentionQuery(draft, draft.length, draft.length)!
+    const [choice] = mentionChoices(people, query.text, [])
+    expect(choice?.id).toBe(id)
+    expect(draft.slice(0, query.start) + mentionText(draft, query.end, choice!.id)).toBe(`See \`@[${ADA}]\` and @[${id}] `)
+  }
 })
 
 it('distinguishes colliding picker labels by provider or account ID', () => {

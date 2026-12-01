@@ -81,17 +81,20 @@ through one function, and an older one never replaces a newer one:
 ```ts inspector/merge.ts
 import type { MessageView } from '@vercel/board'
 
-/**
- * Takes in views of messages, keeping the newer of each. A message's `version` grows with every
- * change to it, so of two views the higher is newer, whatever order they arrive in: a snapshot
- * that lands after the event that outdated it changes nothing.
- */
 export function newest(known: Record<string, MessageView>, views: MessageView[]): Record<string, MessageView> {
   let next = known
   for (const view of views) {
-    if ((next[view.id]?.version ?? -1) > view.version) continue
+    const current = next[view.id]
+    let message = view
+    if (current) {
+      message = current.version > view.version ? current : view
+      const identityDelta = (view.identityAsOf ?? 0) - (current.identityAsOf ?? 0)
+      const attribution = identityDelta === 0 ? message : identityDelta > 0 ? view : current
+      if (message !== attribution) message = { ...message, author: attribution.author, identityAsOf: attribution.identityAsOf }
+      if (message === current) continue
+    }
     if (next === known) next = { ...known }
-    next[view.id] = view
+    next[view.id] = message
   }
   return next
 }
