@@ -3,7 +3,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX, MESSAGE_TEXT_MAX } from '../../contract/schemas.ts'
 import type { ScheduleTiming } from '../../server/index.default.ts'
 import type { ActorDirectoryEntry } from '../../api/routes.ts'
-import { mentionActors } from './board.ts'
+import { mentionActors, refreshMentionChoice } from './board.ts'
 import { mentionAccount, mentionChoices, mentionQuery, mentionText, type MentionQuery } from './mention-completion.ts'
 import { toast } from './chrome.ts'
 import { profilesOf, type State } from './store.ts'
@@ -100,6 +100,9 @@ export function Composer(props: {
   const [selected, setSelected] = useState(0)
   const composing = useRef(false)
   const dismissed = useRef<string | null>(null)
+  const checkingMention = useRef(false)
+  const currentMention = useRef({ query, scope: props.scope })
+  currentMention.current = { query, scope: props.scope }
   const queryOpen = query !== null
   const choices = query ? mentionChoices(directory, query.text, props.participants ?? []) : []
   const highlighted = Math.min(selected, Math.max(0, choices.length - 1))
@@ -128,17 +131,31 @@ export function Composer(props: {
     if (next?.text !== query?.text || next?.start !== query?.start) setSelected(0)
   }
 
-  function pick(actor: ActorDirectoryEntry) {
+  async function pick(actor: ActorDirectoryEntry) {
     const el = area.current
-    if (!el || !query) return
-    const token = mentionText(el.value, query.end, actor.id)
-    if (el.value.length - (query.end - query.start) + token.length > el.maxLength) return
-    const caret = query.start + token.length
-    insert(el, query.start, query.end, token, [caret, caret])
-    change(el.value)
-    setQuery(null)
+    if (!el || !query || checkingMention.current) return
+    checkingMention.current = true
+    try {
+      const { actors, choice } = await refreshMentionChoice(actor, query, props.participants ?? [])
+      const current = currentMention.current
+      if (current.query !== query || current.scope !== props.scope || area.current !== el) return
+      setDirectory(actors)
+      if (!choice) {
+        setSelected(0)
+        return
+      }
+      const token = mentionText(el.value, query.end, choice.id)
+      if (el.value.length - (query.end - query.start) + token.length > el.maxLength) return
+      const caret = query.start + token.length
+      insert(el, query.start, query.end, token, [caret, caret])
+      change(el.value)
+      setQuery(null)
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'could not refresh the actor directory')
+    } finally {
+      checkingMention.current = false
+    }
   }
-
 
   /** Adds files from the picker or a paste, up to what a message can carry. */
   const attach = (added: File[]) => {
@@ -224,7 +241,7 @@ export function Composer(props: {
       }
       if (event.key === 'Enter') {
         event.preventDefault()
-        return pick(choices[highlighted]!)
+        return void pick(choices[highlighted]!)
       }
     }
     if (event.key === 'Escape') return el.blur()
@@ -363,7 +380,7 @@ export function Composer(props: {
                     aria-selected={index === highlighted}
                     tabIndex={-1}
                     onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => pick(actor)}
+                    onClick={() => void pick(actor)}
                   >
                     <span>{actor.name}</span>
                     <span className="faint">@{actor.handle}{account && ` · ${account}`}</span>

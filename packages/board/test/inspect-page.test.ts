@@ -230,3 +230,42 @@ describe("the inspector's page, reading", () => {
     expect(gets('/threads').at(-1)).toEqual({ channel: 'ops', label: 'state=open', limit: '50' })
   })
 })
+
+
+it('refreshes an unchanged exact mention after quarantine and removes a name the directory omits', async () => {
+  const id = 'gitlab:user:12'
+  const text = `ask @[${id}]`
+  const source = { id, kind: 'external', handle: 'source-ada', name: 'Source Ada', avatar: null }
+  next.set('GET /actors', [
+    () => Response.json({ actors: [{ ...source, name: 'Ada Rivera', canonicalId: 'local:user:ada' }], cursor: '1' }),
+    () => Response.json({ actors: [source], cursor: '1' }),
+    () => Response.json({ actors: [], cursor: '1' }),
+  ])
+  page.loadMentionLabels(text, 10)
+  await vi.waitFor(() => expect(page.getState().actors[id]?.name).toBe('Ada Rivera'))
+  page.loadMentionLabels(text, 20)
+  await vi.waitFor(() => expect(page.getState().actors[id]?.name).toBe('Source Ada'))
+  page.loadMentionLabels(text, 30)
+  await vi.waitFor(() => expect(page.getState().actors[id]).toBeUndefined())
+})
+
+
+it('refreshes an expired picker and requires a fresh selection when the matching account changes', async () => {
+  const linked = { id: 'local:user:ada', kind: 'person' as const, handle: 'ada', name: 'Ada', avatar: null, aliases: ['source-ada'] }
+  const source = { id: 'gitlab:user:12', kind: 'external' as const, handle: 'source-ada', name: 'Source Ada', avatar: null }
+  const query = { start: 4, end: 15, text: 'source-ada' }
+  const time = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000)
+  try {
+    next.set('GET /actors', [
+      () => Response.json({ actors: [linked], cursor: '1' }),
+      () => Response.json({ actors: [source], cursor: '2' }),
+    ])
+    await expect(page.mentionActors()).resolves.toEqual([linked])
+    await expect(page.refreshMentionChoice(linked, query, [])).resolves.toMatchObject({ choice: linked })
+    time.mockReturnValue(Date.now() + 30_001)
+    await expect(page.refreshMentionChoice(linked, query, [])).resolves.toEqual({ actors: [source], choice: undefined })
+    await expect(page.refreshMentionChoice(source, query, [])).resolves.toEqual({ actors: [source], choice: source })
+  } finally {
+    time.mockRestore()
+  }
+})

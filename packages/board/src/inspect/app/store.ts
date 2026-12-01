@@ -56,7 +56,7 @@ export type State = {
   discovery: Discovery | null
   channels: Record<string, ChannelView>
   /** Messages as the board last showed them, by ID. Of two views of one, the higher `version` wins. */
-  messages: Record<string, MessageView>
+  messages: Record<string, ObservedMessage>
   ops: Record<string, { id: string; op: Op }[]>
   pending: Pending[]
   actors: Record<string, ActorView>
@@ -149,18 +149,27 @@ export function apply(message: MessageView, op: Op, me: string, now: string): Me
 }
 
 // #region guide inspector/merge.ts
-export function newest(known: Record<string, MessageView>, views: MessageView[]): Record<string, MessageView> {
+type ObservedMessage = MessageView & { identityOrder?: number; identityModeSince?: number }
+
+export function newest(known: Record<string, ObservedMessage>, views: MessageView[], observedAt = 0): Record<string, ObservedMessage> {
   let next = known
   for (const view of views) {
     const current = next[view.id]
-    let message = view
+    let message: ObservedMessage = view
     if (current) {
       message = current.version > view.version ? current : view
-      const identityDelta = (view.identityAsOf ?? 0) - (current.identityAsOf ?? 0)
-      const attribution = identityDelta === 0 ? message : identityDelta > 0 ? view : current
+      const previous = current.identityOrder ?? 0
+      const changedMode = (view.identityAsOf === undefined) !== (current.identityAsOf === undefined)
+      const modeSince = current.identityModeSince ?? 0
+      const identityDelta = changedMode ? observedAt - previous : (view.identityAsOf ?? 0) - (current.identityAsOf ?? 0)
+      const attribution = observedAt < modeSince || identityDelta < 0 ? current : identityDelta > 0 || changedMode ? view : message
       if (message !== attribution) message = { ...message, author: attribution.author, identityAsOf: attribution.identityAsOf }
+      const identityOrder = Math.max(previous, observedAt)
+      const identityModeSince = changedMode && attribution === view ? observedAt : modeSince
+      if (identityOrder !== (message.identityOrder ?? 0) || identityModeSince !== (message.identityModeSince ?? 0))
+        message = { ...message, identityOrder, identityModeSince }
       if (message === current) continue
-    }
+    } else if (observedAt) message = { ...view, identityOrder: observedAt }
     if (next === known) next = { ...known }
     next[view.id] = message
   }
@@ -169,8 +178,8 @@ export function newest(known: Record<string, MessageView>, views: MessageView[])
 // #endregion
 
 /** Takes in message views, the newer of each, with what a newer view settles: your changes it confirms, and a claim it ends. */
-export function merge(state: State, views: MessageView[]): State {
-  const messages = newest(state.messages, views)
+export function merge(state: State, views: MessageView[], observedAt = 0): State {
+  const messages = newest(state.messages, views, observedAt)
   if (messages === state.messages) return state
   let ops = state.ops
   let claims = state.claims
@@ -221,8 +230,8 @@ function activity(state: State, root: string, row: Row): Pick<MessageView, 'crea
  * Takes in a page of a channel's threads: one row per thread, the newer where a thread is listed already. The first
  * page read and every older one set where the next older page starts; the first page read again leaves it.
  */
-export function mergeThreads(state: State, channel: string, page: ThreadsPage, which: 'first' | 'older'): State {
-  const next = merge(state, page.threads.flatMap((t) => (t.last ? [t.message, t.last] : [t.message])))
+export function mergeThreads(state: State, channel: string, page: ThreadsPage, which: 'first' | 'older', observedAt = 0): State {
+  const next = merge(state, page.threads.flatMap((t) => (t.last ? [t.message, t.last] : [t.message])), observedAt)
   const listing = listingOf(next, channel)
   const rows = { ...listing?.rows }
   for (const { message, replies, last } of page.threads) {
@@ -271,8 +280,8 @@ function listed(state: State, message: MessageView): State {
  * channel at once, so it never leaves the page while the stream catches up. A reply's thread moves on
  * when the stream brings it, in order, so replies the stream hasn't brought yet still count.
  */
-export function sent(state: State, key: string, message: MessageView): State {
-  const next = merge({ ...state, pending: state.pending.filter((p) => p.key !== key) }, [message])
+export function sent(state: State, key: string, message: MessageView, observedAt = 0): State {
+  const next = merge({ ...state, pending: state.pending.filter((p) => p.key !== key) }, [message], observedAt)
   return message.re === null ? listed(next, message) : next
 }
 
@@ -285,8 +294,8 @@ export function unlistedReply(state: State, event: BoardEventView): string | nul
 }
 
 /** Folds one live event in: the message it concerns, channel counts, listed threads, and actor details. */
-export function applyEvent(state: State, event: BoardEventView): State {
-  let next = event.message ? merge(state, [event.message]) : state
+export function applyEvent(state: State, event: BoardEventView, observedAt = 0): State {
+  let next = event.message ? merge(state, [event.message], observedAt) : state
   if (event.type === 'message.posted' && event.message) {
     next = listed(next, event.message)
     // One to send later isn't on its way as a message: nothing that lands now stands for it.
@@ -584,8 +593,8 @@ export function profilesOf(state: State, principal: string): string[] {
 }
 
 /** Takes in a claim this tab made: the task as the claim left it, and what its writes carry. */
-export function claimed(state: State, view: MessageView, claim: Claim): State {
-  const next = merge({ ...state, claims: { ...state.claims, [view.id]: claim } }, [view])
+export function claimed(state: State, view: MessageView, claim: Claim, observedAt = 0): State {
+  const next = merge({ ...state, claims: { ...state.claims, [view.id]: claim } }, [view], observedAt)
   // The feed can be ahead of the claim's answer: a task that has moved on since isn't held.
   const now = next.messages[view.id]?.task
   return now?.state === 'claimed' && now.epoch === claim.epoch ? next : unclaimed(next, view.id)

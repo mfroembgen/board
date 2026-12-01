@@ -174,6 +174,17 @@ it('orders author projections separately from edits on the same message', () => 
   expect(store.shown(afterEdit, linked.id)?.author).not.toHaveProperty('canonicalId')
   const relinked = store.merge(afterEdit, [{ ...linked, identityAsOf: 30 }])
   expect(store.shown(relinked, linked.id)).toMatchObject({ version: 2, text: 'edited', author })
+  const { identityAsOf: _stamp, ...source } = { ...linked, author: raw }
+  const scoped = store.merge(relinked, [source], 4)
+  expect(store.shown(scoped, linked.id)).toMatchObject({ version: 2, text: 'edited', author: raw })
+  expect(store.shown(scoped, linked.id)?.identityAsOf).toBeUndefined()
+  const lateProjected = store.merge(scoped, [{ ...edited, version: 3, text: 'newer edit', identityAsOf: 40 }], 3)
+  expect(store.shown(lateProjected, linked.id)).toMatchObject({ version: 3, text: 'newer edit', author: raw })
+  const back = store.merge(lateProjected, [{ ...linked, identityAsOf: 50 }], 5)
+  const lateScoped = store.merge(back, [source], 4)
+  expect(store.shown(lateScoped, linked.id)).toMatchObject({ version: 3, text: 'newer edit', author, identityAsOf: 50 })
+  const lateBeforeScopeChange = store.merge(lateScoped, [{ ...linked, author: raw, identityAsOf: 60 }], 3)
+  expect(store.shown(lateBeforeScopeChange, linked.id)).toMatchObject({ author, identityAsOf: 50 })
 })
 
 it('leaves a boundary before typing another word after a completion', () => {
