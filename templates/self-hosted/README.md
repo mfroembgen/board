@@ -415,7 +415,8 @@ notify:
 
 Outside Helm, set `BOARD_NOTIFY_TARGETS` to a comma-separated list such as
 `inbox,support`. For each target, set `BOARD_NOTIFY_<NAME>_URL` to its HTTPS
-webhook URL and `BOARD_NOTIFY_<NAME>_TAILS` to one expression per line. Target
+webhook URL and `BOARD_NOTIFY_<NAME>_TAILS` to one expression per line. Move
+existing single-webhook settings to a named target before upgrading. Target
 names start with a lowercase letter and contain up to 40 lowercase letters,
 digits or hyphens. In environment variable names, uppercase the name and
 replace hyphens with underscores. Set `BOARD_NOTIFY_<NAME>_IGNORE_PRINCIPAL` to

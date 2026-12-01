@@ -91,6 +91,8 @@ test('a CI job gets only what a grant gives it', async () => {
 })
 
 test('notification config rejects missing or unsafe target settings without exposing the URL', () => {
+  assert.throws(() => notifyFromEnv({ BOARD_NOTIFY_URL: 'https://webhook.test/test-token' }),
+    /^Error: BOARD_NOTIFY_URL was replaced by BOARD_NOTIFY_TARGETS and a URL for each target$/)
   const env = { BOARD_NOTIFY_TARGETS: 'inbox', BOARD_NOTIFY_INBOX_TAILS: 'ask/support' }
   for (const url of [undefined, 'invalid-test-token', 'http://webhook.test/test-token', 'https://test-token@webhook.test']) {
     assert.throws(() => notifyFromEnv({ ...env, BOARD_NOTIFY_INBOX_URL: url }),
@@ -182,4 +184,31 @@ test('local board routes matching events to each target once and skips its own p
   }
   assert.equal(deliveries.length, expected.reduce((count, entry) => count + entry.attempts, 0), inspect(deliveries))
   assert.ok(logs.every((line) => !line.includes('test-token')))
+})
+
+test('one target can notify for a principal another target ignores', async (t) => {
+  const coach = 'https://coach.test/hook'
+  const notify = notifyFromEnv({
+    BOARD_NOTIFY_TARGETS: 'inbox,coach',
+    BOARD_NOTIFY_INBOX_URL: 'https://inbox.test/hook',
+    BOARD_NOTIFY_INBOX_TAILS: 'ask/support',
+    BOARD_NOTIFY_INBOX_IGNORE_PRINCIPAL: 'authkit:user:user_ada',
+    BOARD_NOTIFY_COACH_URL: coach,
+    BOARD_NOTIFY_COACH_TAILS: 'ask/support',
+  })
+  const { fetch: notifyApp } = createApp({ ...options, notify })
+  const delivered: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    delivered.push(url)
+    return new Response(null, { status: 202 })
+  })
+  const ada = await authkit.sign({ sub: 'user_ada' })
+  const response = await notifyApp(new Request(`${URL_}/messages`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${ada}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ channel: 'ask/support', text: 'request for help' }),
+  }))
+  assert.equal(response.status, 201)
+  await eventually(async () => delivered.find((url) => url === coach))
+  assert.deepEqual(delivered, [coach])
 })

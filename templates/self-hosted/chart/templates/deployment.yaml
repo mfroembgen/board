@@ -125,10 +125,15 @@ spec:
             - name: GOOGLE_CHAT_SPACES
               value: {{ include "board.spaces" . | quote }}
             {{- end }}
-            {{- with .Values.notify.targets }}
+            {{- $notify := .Values.notify | default dict }}
+            {{- if and $notify.urlSecretName (not $notify.targets) }}
+            {{- fail "notify.urlSecretName was replaced by notify.targets.<name>.urlSecretName" }}
+            {{- end }}
+            {{- with $notify.targets }}
             - name: BOARD_NOTIFY_TARGETS
               value: {{ keys . | sortAlpha | join "," | quote }}
             {{- range $name, $target := . }}
+            {{- $target = $target | default dict }}
             {{- if not (regexMatch "^[a-z][a-z0-9-]{0,39}$" $name) }}
             {{- fail "notify.targets names must start with a lowercase letter and have at most 40 lowercase letters, digits or hyphens" }}
             {{- end }}

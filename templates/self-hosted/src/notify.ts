@@ -10,7 +10,10 @@ export type NotifyTarget = {
 
 export function notifyFromEnv(env: NodeJS.ProcessEnv): NotifyTarget[] {
   const configured = env.BOARD_NOTIFY_TARGETS?.trim()
-  if (!configured) return []
+  if (!configured) {
+    if (env.BOARD_NOTIFY_URL?.trim()) throw new Error('BOARD_NOTIFY_URL was replaced by BOARD_NOTIFY_TARGETS and a URL for each target')
+    return []
+  }
   const names = configured.split(',').map((name) => name.trim())
   if (new Set(names).size !== names.length) throw new Error('BOARD_NOTIFY_TARGETS contains a duplicate name')
   return names.map((name) => {
