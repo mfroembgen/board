@@ -1,21 +1,29 @@
 import { createHash } from 'node:crypto'
 import type { BoardEventView, Watcher } from '@vercel/board'
 
-export type NotifyOptions = {
+export type NotifyTarget = {
+  name: string
   url: string
   tails: string[]
   ignorePrincipal?: string
 }
 
-export function notifyFromEnv(env: NodeJS.ProcessEnv): NotifyOptions | undefined {
-  const url = env.BOARD_NOTIFY_URL?.trim()
-  if (!url) return
-  const endpoint = URL.parse(url)
-  if (endpoint?.protocol !== 'https:' || endpoint.username || endpoint.password)
-    throw new Error('BOARD_NOTIFY_URL must be an HTTPS URL without user info')
-  const tails = (env.BOARD_NOTIFY_TAILS ?? '').split('\n').map((tail) => tail.trim()).filter(Boolean)
-  if (tails.length === 0) throw new Error('BOARD_NOTIFY_URL needs BOARD_NOTIFY_TAILS too')
-  return { url: endpoint.href, tails, ignorePrincipal: env.BOARD_NOTIFY_IGNORE_PRINCIPAL?.trim() || undefined }
+export function notifyFromEnv(env: NodeJS.ProcessEnv): NotifyTarget[] {
+  const configured = env.BOARD_NOTIFY_TARGETS?.trim()
+  if (!configured) return []
+  const names = configured.split(',').map((name) => name.trim())
+  if (new Set(names).size !== names.length) throw new Error('BOARD_NOTIFY_TARGETS contains a duplicate name')
+  return names.map((name) => {
+    if (!/^[a-z][a-z0-9-]{0,39}$/.test(name))
+      throw new Error('BOARD_NOTIFY_TARGETS names must start with a lowercase letter and have at most 40 lowercase letters, digits or hyphens')
+    const prefix = `BOARD_NOTIFY_${name.toUpperCase().replaceAll('-', '_')}`
+    const endpoint = URL.parse(env[`${prefix}_URL`]?.trim() ?? '')
+    if (endpoint?.protocol !== 'https:' || endpoint.username || endpoint.password)
+      throw new Error(`${prefix}_URL must be an HTTPS URL without user info`)
+    const tails = (env[`${prefix}_TAILS`] ?? '').split('\n').map((tail) => tail.trim()).filter(Boolean)
+    if (tails.length === 0) throw new Error(`${prefix}_TAILS needs at least one watcher expression`)
+    return { name, url: endpoint.href, tails, ignorePrincipal: env[`${prefix}_IGNORE_PRINCIPAL`]?.trim() || undefined }
+  })
 }
 
 type Notification = {
@@ -42,7 +50,11 @@ async function postNotification(url: string, notification: Notification) {
   if (!response.ok) throw new Error(`notification returned HTTP ${response.status}`)
 }
 
-export function notifyWatchers({ url, tails, ignorePrincipal }: NotifyOptions): Record<string, Watcher> {
+export function notifyWatchers(targets: NotifyTarget[]): Record<string, Watcher> {
+  return Object.fromEntries(targets.flatMap(targetWatchers))
+}
+
+function targetWatchers({ name, url, tails, ignorePrincipal }: NotifyTarget): [string, Watcher][] {
   const recent = new Map<string, Promise<void>>()
   const run = ({ event }: { event: BoardEventView }) => {
     const { type, cursor, message } = event
@@ -59,5 +71,5 @@ export function notifyWatchers({ url, tails, ignorePrincipal }: NotifyOptions): 
     if (recent.size > 1024) recent.delete(recent.keys().next().value!)
     return delivery
   }
-  return Object.fromEntries(tails.map((tail) => [`notify-${createHash('sha256').update(tail).digest('hex').slice(0, 16)}`, { tail, run }]))
+  return tails.map((tail) => [`notify-${name}-${createHash('sha256').update(tail).digest('hex').slice(0, 16)}`, { tail, run }])
 }

@@ -125,17 +125,23 @@ spec:
             - name: GOOGLE_CHAT_SPACES
               value: {{ include "board.spaces" . | quote }}
             {{- end }}
-            {{- with .Values.notify }}
-            {{- if .urlSecretName }}
-            - name: BOARD_NOTIFY_URL
+            {{- with .Values.notify.targets }}
+            - name: BOARD_NOTIFY_TARGETS
+              value: {{ keys . | sortAlpha | join "," | quote }}
+            {{- range $name, $target := . }}
+            {{- if not (regexMatch "^[a-z][a-z0-9-]{0,39}$" $name) }}
+            {{- fail "notify.targets names must start with a lowercase letter and have at most 40 lowercase letters, digits or hyphens" }}
+            {{- end }}
+            {{- $prefix := printf "BOARD_NOTIFY_%s" ($name | upper | replace "-" "_") }}
+            - name: {{ $prefix }}_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .urlSecretName | quote }}
+                  name: {{ required (printf "notify.targets.%s.urlSecretName is required" $name) $target.urlSecretName | quote }}
                   key: url
-            - name: BOARD_NOTIFY_TAILS
-              value: {{ join "\n" .tails | trim | required "notify.tails is required with notify.urlSecretName" | quote }}
-            {{- with .ignorePrincipal }}
-            - name: BOARD_NOTIFY_IGNORE_PRINCIPAL
+            - name: {{ $prefix }}_TAILS
+              value: {{ join "\n" $target.tails | trim | required (printf "notify.targets.%s.tails is required" $name) | quote }}
+            {{- with $target.ignorePrincipal }}
+            - name: {{ $prefix }}_IGNORE_PRINCIPAL
               value: {{ . | quote }}
             {{- end }}
             {{- end }}

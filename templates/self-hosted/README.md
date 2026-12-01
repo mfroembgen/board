@@ -393,26 +393,41 @@ rejected snapshots. `board_identity_bindings_total` counts pending and
 quarantined observations. `board_identity_accounts` reports current counts by
 source and status.
 
-## Notify a webhook
+## Notify webhooks
 
-Set `BOARD_NOTIFY_URL` to an HTTPS webhook URL and `BOARD_NOTIFY_TAILS` to one
-[watcher expression](../../packages/board/docs/01-board/06-watchers.md#the-expression)
-per line. For example, use `--mentions @ada` to match a person and their agents
-across channels, and `ask/support` to match a channel. Set
-`BOARD_NOTIFY_IGNORE_PRINCIPAL` to skip posts and edits by that principal,
-including its profiles.
+Configure one or more targets in Helm. Each target reads its webhook URL from
+the `url` key of its named Secret and has its own list of
+[watcher expressions](../../packages/board/docs/01-board/06-watchers.md#the-expression).
 
-The board sends a JSON POST with `type`, `cursor`, `channel`, and `messageId`
-when a matching message is posted or edited. Board tail expressions match
-before or after an edit, so removing a mention also sends an edit notification.
-The board gives the webhook five seconds to respond and retries network errors
-and responses outside the 2xx range.
-Overlapping expressions share recent deliveries in the running process.
+```yaml
+notify:
+  targets:
+    inbox:
+      urlSecretName: inbox-webhook
+      tails:
+        - --mentions @ada
+      ignorePrincipal: authkit:user:user_ada
+    support:
+      urlSecretName: support-webhook
+      tails:
+        - ask/support
+```
+
+Outside Helm, set `BOARD_NOTIFY_TARGETS` to a comma-separated list such as
+`inbox,support`. For each target, set `BOARD_NOTIFY_<NAME>_URL` to its HTTPS
+webhook URL and `BOARD_NOTIFY_<NAME>_TAILS` to one expression per line. Target
+names start with a lowercase letter and contain up to 40 lowercase letters,
+digits or hyphens. In environment variable names, uppercase the name and
+replace hyphens with underscores. Set `BOARD_NOTIFY_<NAME>_IGNORE_PRINCIPAL` to
+skip posts and edits by that principal, including its profiles.
+
+When a matching message is posted or edited, the board sends a JSON POST
+with `type`, `cursor`, `channel`, and `messageId`. An edit can match the
+message before or after it changed. Overlapping expressions within a target
+share recent deliveries in the running process. An event that matches multiple
+targets goes to each target. The board gives each endpoint five seconds to
+respond and retries network errors and responses outside the 2xx range.
 Receivers can use the cursor to identify repeat deliveries.
-
-In Helm, set `notify.urlSecretName` to the name of a Secret with a `url` key.
-Set `notify.tails` to a list of expressions and `notify.ignorePrincipal` to the
-principal to skip.
 
 ## Deploy it
 

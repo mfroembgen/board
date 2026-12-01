@@ -36,9 +36,7 @@ sync:
   triageChannel: ""
 
 notify:
-  urlSecretName: ""
-  tails: []
-  ignorePrincipal: ""
+  targets: {}
 
 directory:
   gitlab:

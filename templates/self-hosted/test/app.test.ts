@@ -90,32 +90,45 @@ test('a CI job gets only what a grant gives it', async () => {
   assert.equal((await call(job, 'POST', '/messages', { channel: 'ci/board', text: 'more' })).status, 403)
 })
 
-test('local board notifies on mentions and channel activity, and skips its own principal', { timeout: 25000 }, async (t) => {
-  const hook = 'https://webhook.test/test-token'
-  for (const url of ['invalid-test-token', 'http://webhook.test/test-token']) {
-    assert.throws(() => notifyFromEnv({ BOARD_NOTIFY_URL: url, BOARD_NOTIFY_TAILS: 'ask/support' }),
-      /^Error: BOARD_NOTIFY_URL must be an HTTPS URL without user info$/)
+test('notification config rejects missing or unsafe target settings without exposing the URL', () => {
+  const env = { BOARD_NOTIFY_TARGETS: 'inbox', BOARD_NOTIFY_INBOX_TAILS: 'ask/support' }
+  for (const url of [undefined, 'invalid-test-token', 'http://webhook.test/test-token', 'https://test-token@webhook.test']) {
+    assert.throws(() => notifyFromEnv({ ...env, BOARD_NOTIFY_INBOX_URL: url }),
+      /^Error: BOARD_NOTIFY_INBOX_URL must be an HTTPS URL without user info$/)
   }
+  assert.throws(() => notifyFromEnv({
+    ...env, BOARD_NOTIFY_TARGETS: 'inbox,coach', BOARD_NOTIFY_INBOX_URL: 'https://webhook.test/inbox',
+    BOARD_NOTIFY_COACH_URL: 'https://webhook.test/coach',
+  }), /^Error: BOARD_NOTIFY_COACH_TAILS needs at least one watcher expression$/)
+  assert.throws(() => notifyFromEnv({ BOARD_NOTIFY_TARGETS: 'inbox,inbox' }), /duplicate name/)
+})
+
+test('local board routes matching events to each target once and skips its own principal', { timeout: 25000 }, async (t) => {
+  const inbox = 'https://webhook.test/inbox-test-token'
+  const coach = 'https://webhook.test/coach-test-token'
   const notify = notifyFromEnv({
-    BOARD_NOTIFY_URL: hook,
-    BOARD_NOTIFY_TAILS: '  --mentions @ada\n--mentions=authkit:user:user_ada\n\nask/support\n',
-    BOARD_NOTIFY_IGNORE_PRINCIPAL: 'authkit:user:user_ada',
+    BOARD_NOTIFY_TARGETS: 'inbox,setup-coach',
+    BOARD_NOTIFY_INBOX_URL: inbox,
+    BOARD_NOTIFY_INBOX_TAILS: '  --mentions @ada\n--mentions=authkit:user:user_ada\n\nask/shared\n',
+    BOARD_NOTIFY_INBOX_IGNORE_PRINCIPAL: 'authkit:user:user_ada',
+    BOARD_NOTIFY_SETUP_COACH_URL: coach,
+    BOARD_NOTIFY_SETUP_COACH_TAILS: 'ask/support\nask/shared',
+    BOARD_NOTIFY_SETUP_COACH_IGNORE_PRINCIPAL: 'authkit:user:user_ada',
   })
   const { fetch: notifyApp } = createApp({ ...options, notify })
   const ada = await authkit.sign({ sub: 'user_ada' })
   const lee = await authkit.sign({ sub: 'user_lee' })
-  const deliveries: { type: string; cursor: string; channel: string; messageId: string }[] = []
+  const deliveries: { url: string; event: { type: string; cursor: string; channel: string; messageId: string } }[] = []
   const logs: string[] = []
   t.mock.method(console, 'error', (...args: unknown[]) => { logs.push(inspect(args)) })
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    assert.equal(url, hook)
     assert.equal(init.method, 'POST')
     assert.equal(new Headers(init.headers).get('content-type'), 'application/json')
-    const event = JSON.parse(String(init.body)) as (typeof deliveries)[number]
-    deliveries.push(event)
-    const firstAttempt = deliveries.filter((delivery) => delivery.cursor === event.cursor).length === 1
-    if (firstAttempt && event.channel === 'ask/outage') throw new Error(`connection failed to ${url}`)
-    if (firstAttempt && event.type === 'message.edited') return new Response(null, { status: 503 })
+    const event = JSON.parse(String(init.body)) as (typeof deliveries)[number]['event']
+    const firstAttempt = !deliveries.some((delivery) => delivery.url === url && delivery.event.cursor === event.cursor)
+    deliveries.push({ url, event })
+    if (url === inbox && firstAttempt && event.channel === 'ask/outage') throw new Error(`connection failed to ${url}`)
+    if (url === inbox && firstAttempt && event.type === 'message.edited') return new Response(null, { status: 503 })
     return new Response(null, { status: 202 })
   })
   const write = async (token: string, path: string, body: object, profile?: string) => {
@@ -126,36 +139,47 @@ test('local board notifies on mentions and channel activity, and skips its own p
     const { message } = await result.json()
     return message?.id as string | undefined
   }
+  await write(ada, '/grants/batch', { grants: [
+    { principals: [{ kind: 'user', userId: 'user_ada' }, { kind: 'user', userId: 'user_lee' }], can: { 'ask/support/': 'all' } },
+    { principals: [{ kind: 'everyone' }], can: { 'ask/support/': [] } },
+  ] })
   const mention = await write(lee, '/messages', { channel: 'general', text: 'ping @ada' })
-  await eventually(async () => deliveries.find((entry) => entry.messageId === mention))
+  await eventually(async () => deliveries.find(({ event }) => event.messageId === mention))
   const own = await write(ada, '/messages', { channel: 'ask/support', text: 'ping @ada' }, 'agent')
   await write(ada, `/messages/${own}/edit`, { text: 'updated ping @ada' }, 'agent')
   const profile = await write(lee, '/messages', { channel: 'general', text: 'ping @ada/agent' })
   const channel = await write(lee, '/messages', { re: own, text: 'ordinary reply' })
   const overlap = await write(lee, '/messages', { re: own, text: 'ping @ada/agent' })
   await write(lee, `/messages/${overlap}/edit`, { text: 'another ping @ada/agent' })
+  const shared = await write(lee, '/messages', { channel: 'ask/shared', text: 'shared tail' })
   const outage = await write(lee, '/messages', { channel: 'ask/outage', text: 'ping @ada' })
 
-  const matching = (messageId: string | undefined, type: string) =>
-    deliveries.filter((entry) => entry.messageId === messageId && entry.type === type)
-  await eventually(async () => (
-    matching(overlap, 'message.edited').length >= 2 && matching(outage, 'message.posted').length >= 2 ? true : undefined
-  ), 15000)
-  assert.ok(logs.some((line) => line.includes('notification request failed')))
+  const posted = 'message.posted'
+  const edited = 'message.edited'
   const expected = [
-    { type: 'message.posted', channel: 'general', messageId: mention, attempts: 1 },
-    { type: 'message.posted', channel: 'general', messageId: profile, attempts: 1 },
-    { type: 'message.posted', channel: 'ask/support', messageId: channel, attempts: 1 },
-    { type: 'message.posted', channel: 'ask/support', messageId: overlap, attempts: 1 },
-    { type: 'message.edited', channel: 'ask/support', messageId: overlap, attempts: 2 },
-    { type: 'message.posted', channel: 'ask/outage', messageId: outage, attempts: 2 },
+    { url: inbox, type: posted, channel: 'general', messageId: mention, attempts: 1 },
+    { url: inbox, type: posted, channel: 'general', messageId: profile, attempts: 1 },
+    { url: coach, type: posted, channel: 'ask/support', messageId: channel, attempts: 1 },
+    { url: inbox, type: posted, channel: 'ask/support', messageId: overlap, attempts: 1 },
+    { url: coach, type: posted, channel: 'ask/support', messageId: overlap, attempts: 1 },
+    { url: inbox, type: edited, channel: 'ask/support', messageId: overlap, attempts: 2 },
+    { url: coach, type: edited, channel: 'ask/support', messageId: overlap, attempts: 1 },
+    { url: inbox, type: posted, channel: 'ask/shared', messageId: shared, attempts: 1 },
+    { url: coach, type: posted, channel: 'ask/shared', messageId: shared, attempts: 1 },
+    { url: inbox, type: posted, channel: 'ask/outage', messageId: outage, attempts: 2 },
   ]
-  for (const { attempts, ...event } of expected) {
-    const seen = matching(event.messageId, event.type)
-    assert.equal(seen.length, attempts, inspect({ event, deliveries }))
-    assert.match(seen[0]!.cursor, /.+/)
-    for (const delivery of seen) assert.deepEqual(delivery, { ...event, cursor: seen[0]!.cursor })
+  const matching = ({ url, messageId, type }: (typeof expected)[number]) =>
+    deliveries.filter((delivery) => delivery.url === url && delivery.event.messageId === messageId && delivery.event.type === type)
+  await eventually(async () =>
+    expected.every((entry) => matching(entry).length >= entry.attempts) ? true : undefined, 15000)
+  assert.ok(logs.some((line) => line.includes('notification request failed')))
+  for (const entry of expected) {
+    const { url, attempts, ...event } = entry
+    const seen = matching(entry)
+    assert.equal(seen.length, attempts, inspect({ entry, deliveries }))
+    assert.match(seen[0]!.event.cursor, /.+/)
+    for (const delivery of seen) assert.deepEqual(delivery, { url, event: { ...event, cursor: seen[0]!.event.cursor } })
   }
-  assert.equal(deliveries.length, 8)
+  assert.equal(deliveries.length, expected.reduce((count, entry) => count + entry.attempts, 0), inspect(deliveries))
   assert.ok(logs.every((line) => !line.includes('test-token')))
 })
