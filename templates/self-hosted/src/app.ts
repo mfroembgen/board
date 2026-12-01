@@ -100,7 +100,7 @@ export function createApp(options: AppOptions) {
     backend: local({ ...(dir !== null ? { dir } : { memory: true }), identities: resolve }),
     url: options.url,
     basePath,
-    authenticate: async (request) => (await people(request)) ?? (await machines(request)),
+    authenticate: async (request) => (await people.authenticate(request)) ?? (await machines(request)),
     sync: syncEntries(options.sync ?? {}, options.url, dropped, rootOf, resolve),
     watch: triageChannel ? { triage: triage(triageChannel) } : {},
   })
@@ -113,7 +113,9 @@ export function createApp(options: AppOptions) {
     team,
     serve,
     dir,
-    ...(identities && options.identity?.googleLink ? { googleChat: { identities, options: { ...options.identity.googleLink, domain } } } : {}),
+    ...(identities && options.identity?.googleLink ? {
+      googleChat: { identities, options: { ...options.identity.googleLink, domain }, verifiedEmail: people.verifiedEmail },
+    } : {}),
     ...(options.people.fetch ? { fetch: options.people.fetch } : {}),
   })
 
