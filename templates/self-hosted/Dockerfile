@@ -29,6 +29,7 @@ ENV NODE_ENV=production PORT=8080 BOARD_DIR=/data
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
+COPY bin/gitlab-directory.ts ./bin/gitlab-directory.ts
 RUN mkdir -p /data && chown node:node /data
 USER node
 EXPOSE 8080

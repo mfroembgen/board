@@ -151,3 +151,19 @@ test('a Pub/Sub push is refused, whatever the environment says, since the board 
   assert.equal((await hook(app, push, `Bearer ${await token()}`)).status, 401)
   assert.deepEqual(await inbox(app, 'gchat'), [])
 })
+
+
+test('Google Chat annotations leave the imported text as the adapter returned it', async () => {
+  const event = chatEvent()
+  Object.assign(event.chat.messagePayload.message, {
+    text: 'Hi <users/8>',
+    annotations: [{ type: 'USER_MENTION', startIndex: 3, length: 9, userMention: { type: 'MENTION', user: { name: 'users/8', type: 'HUMAN', displayName: 'Bo' } } }],
+  })
+  const credential = `Bearer ${await token()}`
+  for (const identity of [undefined, {}]) {
+    const app = board({ gchat: gchatSync }, identity)
+    assert.equal((await hook(app, event, credential)).status, 200)
+    const message = await eventually(async () => (await channel(app, 'support'))[0])
+    assert.equal(message.text, 'Hi \\<users/8>')
+  }
+})

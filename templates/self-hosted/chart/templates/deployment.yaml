@@ -53,10 +53,8 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        {{- $image := printf "%v:%v" .Values.image.repository .Values.image.tag }}
-        {{- $published := and (eq (toString .Values.image.publishedImage) $image) .Values.image.publishedDigest }}
         - name: board
-          image: "{{ $image }}{{ with .Values.image.digest | default $published }}@{{ . }}{{ end }}"
+          image: {{ include "board.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -73,6 +71,19 @@ spec:
               value: {{ required "authkitIssuer is required" .Values.authkitIssuer | quote }}
             - name: TEAM_DOMAIN
               value: {{ required "teamDomain is required" .Values.teamDomain | quote }}
+            {{- if .Values.directory.gitlab.enabled }}
+            - name: BOARD_GITLAB_DIRECTORY_FILE
+              value: /var/run/board-directory/directory.json
+            {{- end }}
+            {{- if or .Values.identity.googleChat.clientId .Values.identity.googleChat.clientSecretName }}
+            - name: GOOGLE_CHAT_LINK_CLIENT_ID
+              value: {{ required "identity.googleChat.clientId is required" .Values.identity.googleChat.clientId | quote }}
+            - name: GOOGLE_CHAT_LINK_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "identity.googleChat.clientSecretName is required" .Values.identity.googleChat.clientSecretName | quote }}
+                  key: client-secret
+            {{- end }}
             {{- with .Values.authkitClientId }}
             - name: AUTHKIT_CLIENT_ID
               value: {{ . | quote }}
@@ -118,6 +129,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            {{- if .Values.directory.gitlab.enabled }}
+            - name: gitlab-directory
+              mountPath: /var/run/board-directory
+              readOnly: true
+            {{- end }}
             # SQLite's temporary files, on a read-only root.
             - name: tmp
               mountPath: /tmp
@@ -137,3 +153,13 @@ spec:
             claimName: {{ .Release.Name }}-data
         - name: tmp
           emptyDir: {}
+        {{- if .Values.directory.gitlab.enabled }}
+        - name: gitlab-directory
+          secret:
+            secretName: {{ include "board.gitlabDirectorySecret" . }}
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: directory.json
+                path: directory.json
+        {{- end }}

@@ -1,0 +1,99 @@
+{{- if .Values.directory.gitlab.enabled }}
+{{- $directory := .Values.directory.gitlab }}
+{{- $name := include "board.gitlabDirectorySecret" . }}
+{{- if empty $directory.allowedDomains }}
+{{- fail "directory.gitlab.allowedDomains is required" }}
+{{- end }}
+{{- $token := required "directory.gitlab.tokenSecretName is required" $directory.tokenSecretName }}
+{{- if or (eq $token $name) (eq $token .Values.sync.gitlab.secretName) (eq $token .Values.sync.gchat.secretName) (eq $token .Values.identity.googleChat.clientSecretName) }}
+{{- fail "the GitLab directory token Secret must be dedicated to the exporter" }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+type: Opaque
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ $name | quote }}]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+spec:
+  schedule: {{ $directory.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          serviceAccountName: {{ $name }}
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: directory
+              image: {{ include "board.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: ["node", "bin/gitlab-directory.ts"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              env:
+                - name: GITLAB_API_URL
+                  value: {{ required "sync.gitlab.apiUrl is required for the GitLab directory" .Values.sync.gitlab.apiUrl | quote }}
+                - name: GITLAB_DIRECTORY_ALLOWED_DOMAINS
+                  value: {{ required "directory.gitlab.allowedDomains is required" $directory.allowedDomains | join "," | quote }}
+                - name: GITLAB_DIRECTORY_SECRET_NAME
+                  value: {{ $name | quote }}
+                - name: GITLAB_DIRECTORY_TOKEN_FILE
+                  value: /var/run/gitlab-directory-token/token
+              volumeMounts:
+                - name: token
+                  mountPath: /var/run/gitlab-directory-token
+                  readOnly: true
+          volumes:
+            - name: token
+              secret:
+                secretName: {{ $token | quote }}
+                defaultMode: 0440
+                items:
+                  - key: token
+                    path: token
+{{- end }}

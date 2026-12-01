@@ -33,6 +33,9 @@ export function Settings(props: { state: State; viewer: Viewer; now: number; lea
             {name}
           </Link>
         ))}
+        {document.querySelector('meta[name="board-google-chat-link"]') && (
+          <a href="/settings/google-chat" className="tab">Google account</a>
+        )}
         <span className="tab-actions" ref={setSlot} />
       </nav>
       <ActionsSlot.Provider value={slot}>

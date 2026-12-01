@@ -4,6 +4,8 @@ import { oidcTokens, type OidcTokensOptions } from '@vercel/board/access'
 import { local } from '@vercel/board/backend-local'
 import { decodeJwt } from 'jose'
 import { browser, type BrowserOptions } from './browser.ts'
+import { createIdentityDb } from './identity.ts'
+import type { GoogleLinkOptions } from './google-identity.ts'
 import { authkitPeople, type PeopleOptions } from './people.ts'
 import { drops } from './drops.ts'
 import { syncEntries, triage, type SyncOptions } from './sync.ts'
@@ -18,6 +20,11 @@ export type AppOptions = {
   machines?: OidcTokensOptions
   browser?: Pick<BrowserOptions, 'clientId' | 'label'>
   sync?: SyncOptions
+  identity?: {
+    directoryFile?: string
+    gitlabApiUrl?: string
+    googleLink?: Omit<GoogleLinkOptions, 'domain'>
+  }
 }
 
 /**
@@ -54,17 +61,43 @@ function untilExpiry(request: Request, response: Response): Response {
 
 export function createApp(options: AppOptions): (request: Request) => Promise<Response> {
   const basePath = new URL(options.url).pathname.replace(/\/+$/, '')
-  const people = authkitPeople({ ...options.people, audience: options.url })
+  const dir = typeof options.dir === 'string' ? options.dir : null
+  const domain = options.people.domain.toLowerCase()
+  const identities = options.identity ? createIdentityDb({
+    dir, domain,
+    directoryFile: options.identity.directoryFile,
+    gitlabApiUrl: options.sync?.gitlab?.apiUrl ?? options.identity.gitlabApiUrl,
+  }) : undefined
+  const unresolved = new Set<string>()
+  const observe: PeopleOptions['observe'] = identities && (async (id, email, handle) => {
+    try {
+      await identities.authkit(id, email, handle)
+      unresolved.delete(id)
+      return true
+    } catch {
+      unresolved.add(id)
+      return false
+    }
+  })
+  const resolve = identities && (() => {
+    if (unresolved.size) throw new Error('board identity observation unavailable')
+    return identities.snapshot()
+  })
+  const people = authkitPeople({ ...options.people, audience: options.url, ...(observe ? { observe } : {}) })
   // CI jobs and pods: OIDC tokens for the board's URL from an issuer a grant names, with what that grant gives.
   const machines = oidcTokens(options.machines)
   const dropped = drops()
   const triageChannel = options.sync?.triageChannel
+  const rootOf = async (message: string): Promise<import('@vercel/board').MessageView> => {
+    const thread = await team.thread(message)
+    return thread.message
+  }
   const team = board({
-    backend: local(typeof options.dir === 'string' ? { dir: options.dir } : options.dir),
+    backend: local({ ...(dir !== null ? { dir } : { memory: true }), identities: resolve }),
     url: options.url,
     basePath,
     authenticate: async (request) => (await people(request)) ?? (await machines(request)),
-    sync: syncEntries(options.sync ?? {}, options.url, dropped, async (message) => (await team.thread(message)).message),
+    sync: syncEntries(options.sync ?? {}, options.url, dropped, rootOf),
     watch: triageChannel ? { triage: triage(triageChannel) } : {},
   })
 
@@ -75,14 +108,15 @@ export function createApp(options: AppOptions): (request: Request) => Promise<Re
     issuer: options.people.issuer,
     team,
     serve,
-    dir: typeof options.dir === 'string' ? options.dir : null,
+    dir,
+    ...(identities && options.identity?.googleLink ? { googleChat: { identities, options: { ...options.identity.googleLink, domain } } } : {}),
     ...(options.people.fetch ? { fetch: options.people.fetch } : {}),
   })
 
   return async (request) => {
     const { pathname } = new URL(request.url)
     if (pathname === '/healthz') return new Response('ok')
-    if (pathname === '/metrics') return new Response(dropped.metrics(), { headers: { 'content-type': 'text/plain; version=0.0.4' } })
+    if (pathname === '/metrics') return new Response(dropped.metrics() + (await identities?.metrics() ?? ''), { headers: { 'content-type': 'text/plain; version=0.0.4' } })
     if (pathname === basePath || pathname.startsWith(`${basePath}/`)) return serve(request)
     return page(request)
   }

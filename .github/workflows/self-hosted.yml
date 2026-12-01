@@ -63,6 +63,20 @@ jobs:
           expected="https://github.com/mfroembgen/board/releases/download/%40vercel/board%40$VERSION/vercel-board-$VERSION.tgz"
           test "$(grep -o 'https://github.com/[^ ]*/vercel-board-[^ ]*\.tgz' README.md)" = "$expected"
       - run: corepack enable && pnpm install --frozen-lockfile
+      - name: Pack Board
+        working-directory: .
+        run: |
+          pnpm install --frozen-lockfile --filter @vercel/board...
+          pnpm --dir packages/board pack --pack-destination "$RUNNER_TEMP/cli"
+          test -f "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      - name: Use the packed Board for template checks
+        run: |
+          board_dir="$(realpath node_modules/@vercel/board)"
+          tar -xzf "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz" --strip-components=1 -C "$board_dir" package/dist
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
       - run: pnpm typecheck
       - run: pnpm test
       - name: Lint the chart
@@ -70,6 +84,16 @@ jobs:
           set -- --set host=board.example.com,authkitIssuer=https://tenant.authkit.app,teamDomain=example.com
           helm lint --strict chart "$@"
           helm template board chart "$@" > /tmp/board.yaml
+          if grep -q 'kind: CronJob' /tmp/board.yaml; then exit 1; fi
+          directory='directory.gitlab.enabled=true,directory.gitlab.tokenSecretName=directory-token,directory.gitlab.allowedDomains[0]=example.com,sync.gitlab.apiUrl=https://gitlab.example.com/api/v4'
+          helm lint --strict chart "$@" --set "$directory"
+          helm template board chart "$@" --set "$directory" --show-only templates/gitlab-directory.yaml > /tmp/directory.yaml
+          helm template board chart "$@" --set "$directory" --show-only templates/deployment.yaml > /tmp/directory-deployment.yaml
+          grep -F 'resourceNames: ["board-gitlab-directory"]' /tmp/directory.yaml
+          grep -F 'verbs: ["get", "update", "patch"]' /tmp/directory.yaml
+          grep -F 'secretName: "directory-token"' /tmp/directory.yaml
+          grep -F 'secretName: board-gitlab-directory' /tmp/directory-deployment.yaml
+          if grep -Fq 'directory-token' /tmp/directory-deployment.yaml; then exit 1; fi
           image="ghcr.io/mfroembgen/board:$VERSION"
           digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
           published=sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
@@ -87,14 +111,6 @@ jobs:
           helm template board chart "$@" --set image.repository=mirror.example.com/board | grep -F "image: \"mirror.example.com/board:$VERSION\""
           helm template board chart "$@" --set image.tag=mine | grep -F 'image: "ghcr.io/mfroembgen/board:mine"'
           helm template board chart "$@" --set image.tag=12345 | grep -F 'image: "ghcr.io/mfroembgen/board:12345"'
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-      - name: Pack Board
-        working-directory: .
-        run: |
-          pnpm install --frozen-lockfile --filter @vercel/board...
-          pnpm --dir packages/board pack --pack-destination "$RUNNER_TEMP/cli"
-          test -f "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz"
         env:
           VERSION: ${{ steps.version.outputs.version }}
       - name: Smoke-test the image on a read-only root

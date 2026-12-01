@@ -221,6 +221,11 @@ export function App() {
         </nav>
       )}
       <main className="main">
+        {document.querySelector('meta[name="board-google-chat-link"][content="pending"]') && (
+          <div className="google-link-prompt">
+            <a href="/settings/google-chat">Link your Google account to connect GitLab and Chat</a>
+          </div>
+        )}
         {current.view === 'activity' && <Activity state={state} options={options} known={known} lead={expand} filters={filters} />}
         {current.view === 'channel' && (
           <Channel key={current.channel} channel={current.channel} state={state} options={options} known={known} lead={expand} filters={filters} />

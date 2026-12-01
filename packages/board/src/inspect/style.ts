@@ -139,6 +139,13 @@ a:focus-visible, button:focus-visible, [role='separator']:focus-visible { outlin
 
 /* --- main and the thread pane --- */
 .main, .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.google-link-prompt {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--hairline);
+  flex: none;
+}
+.google-link-prompt a:hover { text-decoration: underline; }
+
 .main { flex: 1; }
 .pane { position: relative; flex-shrink: 0; }
 @media (max-width: 900px) {

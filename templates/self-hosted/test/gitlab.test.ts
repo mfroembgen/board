@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { beforeEach, mock, test, type TestContext } from 'node:test'
 import { board as createBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { drops } from '../src/drops.ts'
 import { gitlab } from '../src/gitlab.ts'
+import { createIdentityDb } from '../src/identity.ts'
 import { syncFromEnv, type SyncOptions } from '../src/sync.ts'
 import { asAda, board, channel, eventually, inbox, read, thread, until, URL_, type App } from './sync-board.ts'
 
@@ -831,4 +835,41 @@ test('a merge request whose target moved into an excluded group is dropped at on
   await gitlabHook(app, 'Pipeline Hook', pipeline(401, 'failed', { project: fork, target: 42 }))
   assert.equal((await inbox(app, 'gitlab')).length, 1)
   assert.ok(logged.includes('[board] gitlab dropped: excluded path acme/hiring'))
+})
+
+
+test('GitLab copies and imports match the disabled board, and disabled notifications match literal text', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-provider-parity-'))
+  const directoryFile = join(dir, 'directory.json')
+  await writeFile(directoryFile, JSON.stringify({
+    version: 2, source: GITLAB_API, generatedAt: new Date().toISOString(),
+    users: [{ id: 5, username: 'ada', email: 'ada@example.com', googleSubject: '8' }],
+  }))
+  const identities = createIdentityDb({ dir, directoryFile, gitlabApiUrl: GITLAB_API, domain: 'example.com' })
+  await identities.authkit('authkit:user:user_ada', 'ada@example.com', 'ada')
+  assert.equal(identities.linkGoogle('authkit:user:user_ada', '8', 'ada@example.com'), true)
+  identities.close()
+  async function evidence(enabled: boolean) {
+    const sync = { gitlab: gitlabSync() }
+    const app = enabled ? board(sync, { directoryFile }, dir) : board(sync)
+    const incoming = 'Please ask @ada about this'
+    assert.equal((await gitlabHook(app, 'Note Hook', note(1001, 'd1', incoming))).status, 200)
+    const root = await mergeRequestRoot(app)
+    await until(app, root.id, (view) => view.replies.some((reply) => reply.text.includes('Please ask')))
+    const { events } = await read<{ events: { type: string; message?: { text: string }; mentionsViewer?: boolean }[] }>(app, '/events?after=0')
+    const imported = events.find((event) => event.type === 'message.posted' && event.message?.text === incoming)
+    assert.ok(imported)
+    assert.equal(imported.mentionsViewer, enabled ? false : undefined)
+    const at = bodies.length
+    assert.equal((await asAda(app, 'POST', '/messages', { re: root.id, text: 'Confirmed: @[gitlab:user:5] and @nobody' })).status, 201)
+    const sent = await eventually(async () => bodies.slice(at).find((body) => body.includes('Confirmed')))
+    return { imported: imported.message?.text, outbound: (JSON.parse(sent) as { body: string }).body }
+  }
+  try {
+    const disabled = await evidence(false)
+    assert.deepEqual(disabled, { imported: 'Please ask @ada about this', outbound: '**ada**: Confirmed: Ada and @nobody' })
+    assert.deepEqual(await evidence(true), disabled)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

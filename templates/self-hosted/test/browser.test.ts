@@ -25,7 +25,7 @@ const sign = (sub: string, lifetime: string, audience = URL_) =>
 const DAY_MS = 24 * 60 * 60 * 1000
 const emails: Record<string, string> = { user_ada: 'ada@example.com', user_eve: 'eve@elsewhere.test' }
 
-function setup(options: { dir?: string; clientId?: string; url?: string } = {}) {
+function setup(options: { dir?: string; clientId?: string; url?: string; identity?: Parameters<typeof createApp>[0]['identity'] } = {}) {
   const url = options.url ?? URL_
   const clients = new Set<string>(options.clientId ? [options.clientId] : [])
   const deleted = new Set<string>()
@@ -67,6 +67,7 @@ function setup(options: { dir?: string; clientId?: string; url?: string } = {}) 
     dir: options.dir ?? { memory: true },
     people: { issuer: AUTHKIT, domain: 'example.com', jwks, fetch: authkit },
     ...(options.clientId ? { browser: { clientId: options.clientId } } : {}),
+    identity: options.identity,
   })
 
   async function start(to = '/') {
@@ -499,4 +500,70 @@ test("a client the board can't save is kept in memory, and the browser never see
   assert.equal(failed.status, 502)
   const page = await failed.text()
   assert.ok(!page.includes(dir) && !page.includes('refused for'), page)
+})
+
+
+test('links Google Chat only for the board session and verified account that requested it', async () => {
+  let nonce = ''
+  let email = 'other@example.com'
+  let subject = '793'
+  let challenge = ''
+  let exchanges = 0
+  const audience = 'client.apps.googleusercontent.com'
+  const { app, signIn, fromPage } = setup({
+    identity: {
+      googleLink: {
+        clientId: audience, clientSecret: 'local-test-secret', key: jwks,
+        fetch: async (input, init) => {
+          assert.equal(String(input), 'https://oauth2.googleapis.com/token')
+          exchanges++
+          const form = new URLSearchParams(String(init?.body))
+          assert.equal(createHash('sha256').update(form.get('code_verifier')!).digest('base64url'), challenge)
+          assert.equal(form.get('redirect_uri'), `${ORIGIN}/settings/google-chat/callback`)
+          const token = await new SignJWT({ email, email_verified: true, hd: 'example.com', nonce })
+            .setProtectedHeader({ alg: 'RS256', kid: 'k' }).setIssuer('https://accounts.google.com')
+            .setAudience(audience)
+            .setSubject(subject)
+            .setExpirationTime('5m')
+            .sign(privateKey)
+          return Response.json({ id_token: token })
+        },
+      },
+    },
+  })
+  const path = '/settings/google-chat'
+  const unauthenticated = await app(new Request(ORIGIN + path))
+  assert.equal(unauthenticated.status, 401)
+  const session = await signIn('user_ada')
+  const second = await signIn('user_ada')
+  assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="pending"/)
+  assert.match(await (await fromPage(session, path)).text(), /Continue with Google/)
+  assert.equal((await fromPage(session, path, { method: 'POST', headers: { origin: 'https://elsewhere.test' } })).status, 403)
+  const callback = async () => {
+    const begin = await fromPage(session, path, { method: 'POST' })
+    assert.equal(begin.status, 303)
+    const google = new URL(begin.headers.get('location')!)
+    nonce = google.searchParams.get('nonce')!
+    challenge = google.searchParams.get('code_challenge')!
+    const state = google.searchParams.get('state')!
+    return `${path}/callback?code=fixture-code&state=${state}`
+  }
+  const wrong = await callback()
+  assert.equal((await fromPage(second, wrong)).status, 400)
+  assert.equal(exchanges, 0)
+  assert.equal((await fromPage(session, wrong)).status, 400)
+  email = 'ada@example.com'
+  const ok = await callback()
+  assert.equal((await fromPage(session, ok)).status, 303)
+  assert.match(await (await fromPage(session, path)).text(), /Google is linked/)
+  assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="linked"/)
+  assert.equal((await fromPage(session, ok)).status, 400)
+  email = 'other@example.com'
+  subject = '794'
+  assert.equal((await fromPage(session, await callback())).status, 400)
+  assert.match(await (await fromPage(session, path)).text(), /Google is linked/)
+  email = 'ada@example.com'
+  subject = '793'
+  assert.equal((await fromPage(session, await callback())).status, 303)
+  assert.equal(exchanges, 4)
 })

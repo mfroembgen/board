@@ -11,6 +11,7 @@ their OIDC issuer. It needs no Vercel project.
 | `src/app.ts` | `board()` on `local()`, with `url` set and both verifiers |
 | `src/people.ts` | AuthKit access tokens minted for the board's URL as their resource, then the person's verified email from userinfo |
 | `src/sync.ts` | GitLab and Google Chat sync, each on when its secrets are set, and the triage watcher |
+| `bin/gitlab-directory.ts` | Exports the confirmed GitLab directory to one Kubernetes Secret |
 | `bin/board-token.ts` | Signs a person in through the browser (PKCE, dynamic client registration) and prints a token for `vb` |
 | `chart/` | A Helm chart: one replica, `Recreate`, a kept volume |
 
@@ -19,7 +20,6 @@ their OIDC issuer. It needs no Vercel project.
 ```bash
 pnpm install
 BOARD_PUBLIC_URL=http://127.0.0.1:4100/api/board AUTHKIT_ISSUER=https://<tenant>.authkit.app TEAM_DOMAIN=example.com PORT=4100 pnpm start
-pnpm typecheck && pnpm test
 ```
 
 | Variable | What it is |
@@ -29,6 +29,11 @@ pnpm typecheck && pnpm test
 | `TEAM_DOMAIN` | The email domain people must have verified |
 | `BOARD_DIR` | Where the log and attachments live. Default `.board`; `/data` in the image |
 | `PORT`, `HOST` | Where it listens. Default `4100` on `0.0.0.0`; `8080` in the image |
+
+For the template checks, pack the Board in this checkout and extract its
+`package/dist` into `node_modules/@vercel/board`, as the
+[self-hosted workflow](../../.github/workflows/self-hosted.yml) does. Then run
+`pnpm typecheck && pnpm test`.
 
 In AuthKit, register `BOARD_PUBLIC_URL` as a resource indicator, and keep
 dynamic client registration on for `board-token`.
@@ -244,6 +249,100 @@ makes one, the Deployment waits for it, so create its source parameters before
 you deploy. `webhookIngress` adds a second Ingress that matches
 only `/api/board/webhooks/<entry>` exactly, for a controller that faces the
 platform when the rest of the board stays private.
+
+## Link people across Board, GitLab and Google Chat
+
+Linking is off by default. A signed-in person proves their Google account
+through the hosted Board. Board links the AuthKit principal to Google's stable
+`sub`, uses `users/<sub>` to identify the Chat actor, and matches GitLab accounts
+by their `google_oauth2` external UID. Verified email must agree across the
+accounts. People who skip the Google link keep their separate provider actors.
+Only readers with access to every channel see linked names, aliases, and
+expanded author and mention filters. Scoped readers see source actors. Board notifications match the board actor
+and linked source IDs or handles in text the person can read. The source
+actor owns edits and deletions. Sync copies and imports follow the same rules
+with or without identity links.
+
+### GitLab directory
+
+Give a dedicated GitLab automation account a token scoped to `read_user`.
+Add `admin_mode` if the instance requires it. Check that the account can read
+private primary email, confirmation timestamps and the `identities` array from
+`GET /api/v4/users`. The exporter uses `google_oauth2.extern_uid` as the Google
+subject. A GitLab user without that identity stays separate.
+
+Put the token in key `token` of a dedicated Kubernetes Secret in the board's
+namespace. Set these Helm values and provide `sync.gitlab.apiUrl` with the
+instance's HTTPS API v4 URL.
+
+```yaml
+directory:
+  gitlab:
+    enabled: true
+    schedule: "*/15 * * * *"
+    tokenSecretName: gitlab-directory-token
+    allowedDomains: [example.com]
+```
+
+The CronJob uses the board image to run `node bin/gitlab-directory.ts`. Its
+ServiceAccount can get, update and patch only `<release>-gitlab-directory`. It
+publishes `directory.json` after validating every keyset page and uses a
+resource-version guard when updating the Secret. A full page without a next
+link must be followed by an empty response after its last numeric ID. Failed
+exports leave the previous snapshot in place.
+
+```text
+{version: 2, source, generatedAt, users: [{id, username, email, googleSubject}]}
+```
+
+`source` is the normalized HTTPS GitLab API v4 URL. Board checks that it matches
+`sync.gitlab.apiUrl`. `generatedAt` is UTC in ISO 8601 format. User IDs are
+positive integers in ascending order, emails are lowercase, and
+`googleSubject` is a string of digits or null.
+
+The Deployment reads the optional volume at `BOARD_GITLAB_DIRECTORY_FILE`,
+which the chart sets to `/var/run/board-directory/directory.json`. Kubernetes
+refreshes the mount. Board uses the source actor for a GitLab account once its
+last accepted snapshot is over an hour old. A newer snapshot that omits a
+previously seen account retires its binding. If the configured API URL
+changes, Board stops using the saved GitLab links because numeric IDs can
+repeat on another instance.
+
+### Google Chat
+
+Create a confidential Google OAuth web client with redirect URI
+`https://<host>/settings/google-chat/callback`. Store its secret in key
+`client-secret` of a Kubernetes Secret and set
+`identity.googleChat.clientId` and `identity.googleChat.clientSecretName`.
+Outside the chart, use `GOOGLE_CHAT_LINK_CLIENT_ID` and
+`GOOGLE_CHAT_LINK_CLIENT_SECRET`. Signed-in users follow the link prompt or open
+**Settings → Google account**
+and select the Google account with their Board email. The link uses state,
+nonce and PKCE. Board retains the verified subject and email and discards the
+Google tokens.
+
+Google proof expires after 30 days. The hosted inspector prompts users to prove
+the same subject again. Expired bindings use source attribution and filters.
+Selecting an unrelated Google account leaves the existing link in place.
+WorkOS can attach a sign-in to an existing user by verified email.
+Its documented user fields provide no ownership-change timestamp, so a recycled
+address can retain its previous binding until the proof expires.
+[WorkOS identity linking](https://workos.com/docs/authkit/identity-linking) · [WorkOS user fields](https://workos.com/docs/reference/authkit/user)
+
+### Back up and monitor links
+
+Board creates private `identity.db` beside `local.db` when linking is enabled.
+Back them up together. A conflicting subject, address or duplicate account
+quarantines the binding, and Board preserves quarantined and retired IDs for
+operator investigation. Investigate those records against the identity providers
+before correcting them. After an upgrade from the email-based preview, users
+must prove their Google subject through the hosted Board.
+
+Monitor `board_gitlab_directory_age_seconds` for absence or age above 3,600
+seconds when the exporter is enabled. `board_gitlab_directory_rejected_total`
+tracks rejected snapshots. `board_identity_bindings_total` counts pending and
+quarantined observations. `board_identity_accounts` reports current counts by
+source and status. These metrics carry no account identifiers.
 
 ## Deploy it
 

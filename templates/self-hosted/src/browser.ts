@@ -3,6 +3,8 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Board } from '@vercel/board'
 import { inspector } from '@vercel/board/inspect'
+import { googleLink, type GoogleLinkOptions } from './google-identity.ts'
+import type { IdentityDb } from './identity.ts'
 import { decodeJwt, EncryptJWT, jwtDecrypt } from 'jose'
 
 export type BrowserOptions = {
@@ -14,6 +16,7 @@ export type BrowserOptions = {
   clientId?: string
   label?: string
   fetch?: typeof fetch
+  googleChat?: { identities: IdentityDb; options: GoogleLinkOptions }
 }
 
 type Tokens = {
@@ -37,6 +40,8 @@ type SavedClient = { issuer?: string; redirectUri?: string; clientId?: unknown }
 type Pending = { state: string; verifier: string; to: string; clientId: string }
 type Refusal = { status: number; why: string }
 
+const CHAT_LINK = '/settings/google-chat'
+const CHAT_CALLBACK = `${CHAT_LINK}/callback`
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000
 const REFRESH_AHEAD_MS = 60_000
 const PAGE_TOKEN = 'page'
@@ -74,6 +79,7 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
   const key = crypto.getRandomValues(new Uint8Array(32))
   const sessions = new Map<string, Session>()
   const inspect = inspector({ board: options.team, basePath: '' })
+  const google = options.googleChat ? googleLink(options.googleChat.options, `${origin}${CHAT_CALLBACK}`) : null
 
   const cookie = (name: string, value: string, maxAge: number) =>
     `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
@@ -85,10 +91,10 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
       .find((part) => part.startsWith(`${name}=`))
       ?.slice(name.length + 1) ?? null
 
-  const html = (status: number, body: string, headers: Headers = new Headers()) => {
-    const page = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PAGE_POLICY, 'referrer-policy': 'same-origin' }
+  const html = (status: number, body: string, headers: Headers = new Headers(), policy = PAGE_POLICY) => {
+    const page = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy, 'referrer-policy': 'same-origin' }
     for (const [name, value] of Object.entries({ ...NO_STORE, ...page })) headers.set(name, value)
-    const markup = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>board</title><style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#fafafa;color:#111}main{text-align:center;padding:16px;max-width:28rem}a.button,button{display:inline-block;font:inherit;padding:.6em 1.4em;border-radius:6px;border:0;background:#111;color:#fff;text-decoration:none;cursor:pointer}p.note{color:#666}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}a.button,button{background:#eee;color:#111}p.note{color:#999}}</style></head><body><main>${body}</main></body></html>`
+    const markup = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>board</title><style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#fafafa;color:#111}main{text-align:center;padding:16px;max-width:28rem}a{color:inherit;text-underline-offset:.16em}a.button,button{display:inline-block;font:inherit;padding:.6em 1.4em;border-radius:6px;border:0;background:#111;color:#fff;text-decoration:none;cursor:pointer}p.note{color:#666}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}a.button,button{background:#eee;color:#111}p.note{color:#999}}</style></head><body><main>${body}</main></body></html>`
     return new Response(markup, { status, headers })
   }
 
@@ -352,8 +358,47 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
       return html(502, `<h1>board</h1><p class="note">AuthKit didn't renew your sign-in. Try again in a moment.</p>${again}${SIGN_OUT_FORM}`)
     }
     const page = await inspect(new Request(new URL('/', origin)))
-    const shell = (await page.text()).replace(/<meta name="inspect-named"[^>]*>\n?/, '')
+    let googleStatus = ''
+    if (options.googleChat) {
+      const response = await options.serve(new Request(`${api}/me`, { headers: { authorization: `Bearer ${token}` } }))
+      if (response.ok) {
+        const { principal } = await response.json() as { principal: string }
+        googleStatus = options.googleChat.identities.googleLinked(principal) ? 'linked' : 'pending'
+      }
+    }
+    const link = googleStatus ? `<meta name="board-google-chat-link" content="${googleStatus}">` : ''
+    const shell = (await page.text()).replace(/<meta name="inspect-named"[^>]*>\n?/, link)
     return new Response(request.method === 'HEAD' ? null : shell, { status: page.status, headers: page.headers })
+  }
+
+  async function connectGoogleChat(request: Request, url: URL): Promise<Response> {
+    if (!google || !options.googleChat) return new Response('Not found', { status: 404, headers: NO_STORE })
+    const signedIn = current(request)
+    const token = signedIn === null ? null : await liveToken(signedIn)
+    if (!signedIn || !token) return signInPage(token === undefined ? 502 : 401, CHAT_LINK, 'Sign in to link your Google account.')
+    const response = await options.serve(new Request(`${api}/me`, { headers: { authorization: `Bearer ${token}` } }))
+    if (!response.ok) return signInPage(response.status, CHAT_LINK, 'Sign in to link your Google account.')
+    const { principal } = await response.json() as { principal: string }
+    const identities = options.googleChat.identities
+    const action = (label = 'Continue with Google') => `<form method="post" action="${CHAT_LINK}"><button type="submit">${label}</button></form>`
+    const back = '<p><a href="/settings">Back to settings</a></p>'
+    const policy = PAGE_POLICY.replace("form-action 'self'", "form-action 'self' https://accounts.google.com")
+    const page = (status: number, content: string) => html(status, `<h1>Link your Google account</h1>${content}${back}`, new Headers(), policy)
+    if (url.pathname === CHAT_CALLBACK) {
+      const verified = await google.complete(url, signedIn.id, principal)
+      if (!verified || signedIn.session.ended.signal.aborted || signedIn.session.endsAt <= Date.now()
+          || !identities.linkGoogle(principal, verified.subject, verified.email))
+        return page(400, `<p>Choose the Google account with the same verified email as your board account.</p>${action()}`)
+      return new Response(null, { status: 303, headers: { ...NO_STORE, location: CHAT_LINK } })
+    }
+    if (request.method === 'POST') {
+      if (request.headers.get('origin') !== origin) return json(403, 'forbidden', "link Google from the board's own page")
+      const target = google.start(signedIn.id, principal)
+      return target ? new Response(null, { status: 303, headers: { ...NO_STORE, location: target.href } }) : page(429, '<p>Too many link requests. Try again in a few minutes.</p>')
+    }
+    return identities.googleLinked(principal)
+      ? page(200, `<p>Google is linked to your board account.</p>${action('Refresh Google link')}`)
+      : page(200, `<p>Link your Google account to connect GitLab and Chat.</p>${action()}`)
   }
 
   const signOutPage = () => html(200, `<h1>board</h1>${SIGN_OUT_FORM}`)
@@ -368,6 +413,8 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
     const url = new URL(request.url)
     const reading = request.method === 'GET' || request.method === 'HEAD'
     if (url.pathname === '/board' || url.pathname.startsWith('/board/')) return proxy(request, url)
+    if ((url.pathname === CHAT_LINK && (reading || request.method === 'POST')) || (url.pathname === CHAT_CALLBACK && request.method === 'GET'))
+      return connectGoogleChat(request, url)
     if (url.pathname === '/sign-out' && request.method === 'POST') return signOut(request)
     if (!reading) return json(405, 'method_not_allowed', 'method not allowed')
     return (Object.hasOwn(pages, url.pathname) ? pages[url.pathname]! : home)(request, url)
