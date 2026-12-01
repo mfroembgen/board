@@ -1,6 +1,7 @@
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
 import type { ActorDirectoryEntry } from '../../api/routes.ts'
+import { own } from '../../contract/own.ts'
 
 export type MentionQuery = { start: number; end: number; text: string }
 
@@ -79,4 +80,18 @@ export function mentionChoices(actors: readonly ActorDirectoryEntry[], query: st
     .map(({ actor }) => actor)
     .filter((actor) => !seen.has(actor.id) && !!seen.add(actor.id))
     .slice(0, 8)
+}
+
+export function sourceMentionText(text: string, sources: Record<string, string>): string {
+  return text.replace(/@\[([^\]\s]+)\]/g, (token, id: string) => {
+    const source = own(sources, id)
+    return source ? `@[${source}]` : token
+  })
+}
+
+export function mentionAccount(actor: ActorDirectoryEntry, choices: readonly ActorDirectoryEntry[]): string | null {
+  const collisions = choices.filter(({ name, handle }) => name === actor.name && handle === actor.handle)
+  if (collisions.length < 2) return null
+  const platform = actor.platform
+  return platform && collisions.filter((other) => other.platform === platform).length === 1 ? platform : actor.id
 }

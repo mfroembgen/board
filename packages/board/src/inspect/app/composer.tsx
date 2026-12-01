@@ -1,10 +1,10 @@
 import { Clock, CloudOff, FileText, ListTodo, Paperclip, Tag, X } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX } from '../../contract/schemas.ts'
+import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX, MESSAGE_TEXT_MAX } from '../../contract/schemas.ts'
 import type { ScheduleTiming } from '../../server/index.default.ts'
 import type { ActorDirectoryEntry } from '../../api/routes.ts'
 import { mentionActors } from './board.ts'
-import { mentionChoices, mentionQuery, mentionText, type MentionQuery } from './mention-completion.ts'
+import { mentionAccount, mentionChoices, mentionQuery, mentionText, sourceMentionText, type MentionQuery } from './mention-completion.ts'
 import { toast } from './chrome.ts'
 import { profilesOf, type State } from './store.ts'
 import { actorFor, taskIds } from './task.tsx'
@@ -18,17 +18,24 @@ import { fileSize, laterFields, timingWords } from './words.ts'
 const MAX_HEIGHT = 160
 
 const draftKey = (scope: string) => `board.draft:${scope}`
-function readDraft(scope: string): string {
+const linkedDraftKey = (scope: string) => `board.linked-draft:${scope}`
+type Draft = { text: string; sources: Record<string, string> }
+
+function readDraft(scope: string): Draft {
   try {
-    return sessionStorage.getItem(draftKey(scope)) ?? ''
+    const linked = sessionStorage.getItem(linkedDraftKey(scope))
+    if (linked) return JSON.parse(linked) as Draft
+    return { text: sessionStorage.getItem(draftKey(scope)) ?? '', sources: {} }
   } catch {
-    return ''
+    return { text: '', sources: {} }
   }
 }
-function writeDraft(scope: string, text: string) {
+
+function writeDraft(scope: string, text: string, sources: Record<string, string>) {
   try {
-    if (text) sessionStorage.setItem(draftKey(scope), text)
-    else sessionStorage.removeItem(draftKey(scope))
+    if (text) sessionStorage.setItem(linkedDraftKey(scope), JSON.stringify({ text, sources }))
+    else sessionStorage.removeItem(linkedDraftKey(scope))
+    sessionStorage.removeItem(draftKey(scope))
   } catch {}
 }
 
@@ -70,7 +77,8 @@ export function Composer(props: {
   onSend: (send: Send) => void
   onEditLast?: () => void
 }) {
-  const [text, setText] = useState(() => readDraft(props.scope))
+  const [text, setText] = useState(() => readDraft(props.scope).text)
+  const draftSources = useRef<Record<string, string>>({})
   const [channel, setChannel] = useState(props.channel ?? '')
   const [task, setTask] = useState(props.tasks?.always ?? false)
   const [needs, setNeeds] = useState('')
@@ -125,7 +133,10 @@ export function Composer(props: {
     const el = area.current
     if (!el || !query) return
     const token = mentionText(el.value, query.end, actor.id)
-    if (el.value.length - (query.end - query.start) + token.length > el.maxLength) return
+    const value = el.value.slice(0, query.start) + token + el.value.slice(query.end)
+    const sources = actor.mentionId ? { ...draftSources.current, [actor.id]: actor.mentionId } : draftSources.current
+    if (Math.max(value.length, sourceMentionText(value, sources).length) > el.maxLength) return
+    draftSources.current = sources
     const caret = query.start + token.length
     insert(el, query.start, query.end, token, [caret, caret])
     change(el.value)
@@ -149,7 +160,9 @@ export function Composer(props: {
   }
 
   useEffect(() => {
-    setText(readDraft(props.scope))
+    const draft = readDraft(props.scope)
+    setText(draft.text)
+    draftSources.current = draft.sources
     setQuery(null)
     dismissed.current = null
     if (!matchMedia('(max-width: 900px)').matches && !props.channels) area.current?.focus({ preventScroll: true })
@@ -163,7 +176,7 @@ export function Composer(props: {
 
   const change = (value: string) => {
     setText(value)
-    writeDraft(props.scope, value)
+    writeDraft(props.scope, value, draftSources.current)
   }
 
   const target = channel.trim().replace(/^#/, '')
@@ -172,9 +185,11 @@ export function Composer(props: {
   const send = () => {
     if (!text.trim() && files.length === 0) return
     if (props.channels && !target) return toast('pick a channel to post in')
+    const outgoing = sourceMentionText(text.trim(), draftSources.current)
+    if (outgoing.length > MESSAGE_TEXT_MAX) return toast(`a message holds at most ${MESSAGE_TEXT_MAX} characters`)
     const me = tasking?.state.me
     props.onSend({
-      text: text.trim(),
+      text: outgoing,
       noSync,
       channel: target,
       labels,
@@ -183,6 +198,7 @@ export function Composer(props: {
       ...(later && !asTask ? { later } : {}),
     })
     setLater(null)
+    draftSources.current = {}
     change('')
     setQuery(null)
     setLabels({})
@@ -315,7 +331,7 @@ export function Composer(props: {
             ref={area}
             data-composer={props.role}
             rows={2}
-            maxLength={10_000}
+            maxLength={MESSAGE_TEXT_MAX}
             value={text}
             placeholder={props.placeholder}
             aria-autocomplete="list"
@@ -345,21 +361,24 @@ export function Composer(props: {
           />
           {choices.length > 0 && (
             <div id={listId} className="mention-choices" role="listbox" aria-label="Mention someone">
-              {choices.map((actor, index) => (
-                <button
-                  id={`${listId}-${index}`}
-                  key={actor.id}
-                  type="button"
-                  role="option"
-                  aria-selected={index === highlighted}
-                  tabIndex={-1}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => pick(actor)}
-                >
-                  <span>{actor.name}</span>
-                  <span className="faint">@{actor.handle}</span>
-                </button>
-              ))}
+              {choices.map((actor, index) => {
+                const account = mentionAccount(actor, choices)
+                return (
+                  <button
+                    id={`${listId}-${index}`}
+                    key={actor.id}
+                    type="button"
+                    role="option"
+                    aria-selected={index === highlighted}
+                    tabIndex={-1}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => pick(actor)}
+                  >
+                    <span>{actor.name}</span>
+                    <span className="faint">@{actor.handle}{account && ` · ${account}`}</span>
+                  </button>
+                )
+              })}
             </div>
           )}
         </div>

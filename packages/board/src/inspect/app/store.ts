@@ -171,14 +171,9 @@ export function merge(state: State, views: MessageView[]): State {
   if (messages === state.messages) return state
   let ops = state.ops
   let claims = state.claims
-  let actors = state.actors
   for (const view of views) {
     // An older view changed nothing.
     if (messages[view.id] !== view) continue
-    if (view.author) {
-      if (actors === state.actors) actors = { ...actors }
-      actors[view.by.actor] = view.author
-    }
     // A claim is over once the board shows the task released, settled, held, or claimed again.
     const claim = claims[view.id]
     if (claim && !(view.task?.state === 'claimed' && view.task.epoch === claim.epoch)) {
@@ -195,7 +190,7 @@ export function merge(state: State, views: MessageView[]): State {
       }
     }
   }
-  return { ...state, messages, ops, claims, actors }
+  return { ...state, messages, ops, claims }
 }
 
 // #region guide inspector/pending.ts
@@ -350,10 +345,10 @@ export function shown(state: State, id: string, now = new Date().toISOString()):
   let out = message
   for (const { op } of state.ops[id] ?? []) out = apply(out, op, state.me?.actor ?? '', now)
   const actor = state.actors[message.by.actor]
-  // Who it acts through, and its platform, stay as the board showed them when what it records now doesn't say.
-  const via = actor?.via ?? out.author?.via
-  const platform = actor?.platform ?? out.author?.platform
-  return actor ? { ...out, author: { ...actor, ...(via ? { via } : {}), ...(platform ? { platform } : {}) } } : out
+  if (!actor || out.author?.canonicalId || (out.author && actor.canonicalId)) return out
+  const via = actor.via ?? out.author?.via
+  const platform = actor.platform ?? out.author?.platform
+  return { ...out, author: { ...actor, ...(via ? { via } : {}), ...(platform ? { platform } : {}) } }
 }
 
 export type Thread = { root: MessageView; replies: MessageView[]; pending: Pending[] }

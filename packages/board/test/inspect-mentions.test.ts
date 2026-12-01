@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { BoardEventView, MessageView } from '../src/api/routes.ts'
 import * as store from '../src/inspect/app/store.ts'
-import { mentionChoices, mentionQuery, mentionText } from '../src/inspect/app/mention-completion.ts'
+import { mentionAccount, mentionChoices, mentionQuery, mentionText, sourceMentionText } from '../src/inspect/app/mention-completion.ts'
 import { notice } from '../src/inspect/app/words.ts'
 
 const ME = { actor: 'vercel:user:u_julian', handle: 'julian' }
@@ -56,7 +56,6 @@ describe('which live messages mention you', () => {
 
   it("doesn't count your own posts, by your actor, and counts your agents'", () => {
     const mine = posted(1, 'note to self, @julian', { by: { actor: ME.actor, principal: ME.actor, profile: null } })
-    // Your agent shares your credentials, but it isn't you.
     const agent = posted(2, '@julian done', { by: { actor: `${ME.actor}+claude`, principal: ME.actor, profile: 'claude' } })
     expect(mentioned(mine, agent)).toEqual(['2'])
   })
@@ -98,7 +97,6 @@ describe('a post on its way, when the feed brings it first', () => {
     const state = { ...store.initialState, me: { actor: ME.actor } as store.State['me'], pending: [pending] }
     const after = store.applyEvent(state, event('message.posted', message(1, `@[${ADA}] can you look?`, { by: mine })))
     expect(after.pending).toEqual([])
-    // Saying something else, it's another post.
     const other = store.applyEvent(state, event('message.posted', message(2, `@[${ADA}] can you look now?`, { by: mine })))
     expect(other.pending).toEqual([pending])
   })
@@ -168,7 +166,8 @@ it('shows a fresh source author after the link is quarantined', () => {
   const linked = message(1, 'hello', { by: { actor, principal: actor, profile: null }, author })
   const state = store.merge({ ...store.initialState, actors: { [actor]: author } }, [linked])
   const refreshed = store.merge(state, [{ ...linked, author: raw }])
-  expect(store.shown(refreshed, linked.id)?.author).toEqual(raw)
+  const delayed = store.merge(refreshed, [{ ...linked, id: '2', version: 2 }])
+  expect(store.shown(delayed, linked.id)?.author).toEqual(raw)
 })
 
 it('leaves a boundary before typing another word after a completion', () => {
@@ -176,4 +175,21 @@ it('leaves a boundary before typing another word after a completion', () => {
   const { start, end } = mentionQuery(text, text.length, text.length)!
   const completed = text.slice(0, start) + mentionText(text, end, ADA)
   expect(completed + 'smith').toBe(`Ask @[${ADA}] smith`)
+})
+
+it('inserts the canonical actor in the draft and sends a source actor in shared text', () => {
+  const source = 'gitlab:user:12'
+  const completed = `Ask ${mentionText('Ask @ada', 8, ADA)}`
+  expect(completed).toBe(`Ask @[${ADA}] `)
+  expect(sourceMentionText(completed, { [ADA]: source })).toBe(`Ask @[${source}] `)
+})
+
+it('distinguishes colliding picker labels by provider or account ID', () => {
+  const raw = { kind: 'external' as const, handle: 'ada', name: 'Ada', avatar: null }
+  const gitlab = { ...raw, id: 'gitlab:user:12', platform: 'gitlab' }
+  const chat = { ...raw, id: 'gchat:user:22', platform: 'gchat' }
+  const others = [gitlab, chat, { ...gitlab, id: 'gitlab:user:13' }]
+  expect(mentionAccount(gitlab, others)).toBe(gitlab.id)
+  expect(mentionAccount(chat, others)).toBe('gchat')
+  expect(mentionAccount(chat, [chat])).toBeNull()
 })
