@@ -22,6 +22,7 @@ test('the entry point enables Google linking and keeps identity metrics on the i
       GOOGLE_CHAT_LINK_CLIENT_ID: 'client.apps.googleusercontent.com',
       GOOGLE_CHAT_LINK_CLIENT_SECRET: 'test-secret',
       BOARD_IDENTITY_METRICS_PORT: '0',
+      BOARD_IDENTITY_METRICS_TOKEN: 'metrics-test-token',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -49,7 +50,9 @@ test('the entry point enables Google linking and keeps identity metrics on the i
   const publicMetrics = await fetch(origin + '/metrics')
   assert.equal(publicMetrics.status, 200)
   assert.doesNotMatch(await publicMetrics.text(), /board_identity_|board_gitlab_directory_/)
-  const metrics = await fetch(internal + '/metrics')
+  assert.equal((await fetch(internal + '/metrics')).status, 401)
+  assert.equal((await fetch(internal + '/metrics', { headers: { authorization: 'Bearer wrong-token' } })).status, 401)
+  const metrics = await fetch(internal + '/metrics', { headers: { authorization: 'Bearer metrics-test-token' } })
   assert.equal(metrics.status, 200)
   assert.match(await metrics.text(), /^board_identity_bindings_total\{status="pending"\} 0$/m)
   assert.equal((await fetch(internal + '/settings/google-chat')).status, 404)

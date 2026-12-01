@@ -1,10 +1,11 @@
 // A self-hosted board: @vercel/board on a disk of its own, for people (AuthKit) and machines (OIDC grants).
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { board } from '@vercel/board'
 import { oidcTokens, type OidcTokensOptions } from '@vercel/board/access'
 import { local } from '@vercel/board/backend-local'
 import { decodeJwt } from 'jose'
 import { browser, type BrowserOptions } from './browser.ts'
-import { createIdentityDb, identityDbExists } from './identity.ts'
+import { createIdentityDb } from './identity.ts'
 import type { GoogleLinkOptions } from './google-identity.ts'
 import { authkitPeople, type PeopleOptions } from './people.ts'
 import { drops } from './drops.ts'
@@ -20,6 +21,7 @@ export type AppOptions = {
   machines?: OidcTokensOptions
   browser?: Pick<BrowserOptions, 'clientId' | 'label'>
   sync?: SyncOptions
+  identityMetricsToken?: string
   identity?: {
     directoryFile?: string
     gitlabApiUrl?: string
@@ -66,7 +68,7 @@ export function createApp(options: AppOptions) {
   const dir = typeof options.dir === 'string' ? options.dir : null
   const domain = options.people.domain.toLowerCase()
   const gitlabApiUrl = options.sync?.gitlab?.apiUrl ?? options.identity?.gitlabApiUrl
-  if (!options.identity && gitlabApiUrl && identityDbExists(dir))
+  if (!options.identity && gitlabApiUrl && dir !== null)
     createIdentityDb({ dir, domain, gitlabApiUrl }).close()
   const identities = options.identity ? createIdentityDb({
     dir, domain,
@@ -123,8 +125,15 @@ export function createApp(options: AppOptions) {
     return page(request)
   }
 
-  const identityMetrics = async (request: Request) =>
-    identities && new URL(request.url).pathname === '/metrics' ? prometheus(await identities.metrics()) : new Response(null, { status: 404 })
+  const digest = (token: string) => createHash('sha256').update(token).digest()
+  const metricsToken = options.identityMetricsToken && digest(options.identityMetricsToken)
+  const identityMetrics = async (request: Request) => {
+    if (!identities || !metricsToken || new URL(request.url).pathname !== '/metrics') return new Response(null, { status: 404 })
+    const bearer = /^Bearer (\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1]
+    if (!bearer || !timingSafeEqual(metricsToken, digest(bearer)))
+      return new Response(null, { status: 401, headers: { 'www-authenticate': 'Bearer' } })
+    return prometheus(await identities.metrics())
+  }
 
   return { fetch, identityMetrics }
 }

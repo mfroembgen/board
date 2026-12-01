@@ -45,6 +45,7 @@ directory:
 identity:
   metrics:
     enabled: false
+    tokenSecretName: ""
   googleChat:
     clientId: ""
     clientSecretName: ""

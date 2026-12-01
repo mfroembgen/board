@@ -310,11 +310,13 @@ which the chart sets to `/var/run/board-directory/directory.json`. Kubernetes
 refreshes the mount. Board uses the source actor for a GitLab account once its
 last accepted snapshot is over an hour old. A newer snapshot that omits a
 previously seen account retires its binding. Board pins the configured API URL
-in `identity.db` when you first enable the directory. A different configured
-URL or snapshot source disables GitLab projection across restarts. GitLab
-account IDs can repeat across instances.
+in `identity.db` when GitLab sync starts, even with the directory off. A
+different configured URL or snapshot source disables GitLab projection across
+restarts. An existing board log without a pin also starts with GitLab projection
+disabled. GitLab account IDs can repeat across instances.
 
-To recover, restore the pinned API URL and an export from that instance. Check
+Use the command below to confirm the source of an existing log or recover from
+a mismatch. Restore the pinned API URL and an export from that instance. Check
 that the board log contains only that instance's GitLab history. If the board
 imported from a different instance, restore the matching board log from backup
 before resetting. Use a new board to sync a different instance.
@@ -345,7 +347,9 @@ Google tokens.
 
 Google proof expires after 30 days. The hosted inspector prompts users to prove
 the same subject again. Expired bindings use source attribution and filters.
-Selecting an unrelated Google account leaves the existing link in place.
+Selecting an unrelated Google account leaves the existing link in place. If
+Google verifies the same email with a different subject while the original
+proof is valid, Board quarantines the old binding.
 WorkOS can attach a sign-in to an existing user by verified email.
 Its documented user fields provide no ownership-change timestamp, so a recycled
 address can retain its previous binding until the proof expires.
@@ -353,17 +357,20 @@ address can retain its previous binding until the proof expires.
 
 ### Back up and monitor links
 
-Board creates private `identity.db` beside `local.db` when linking is enabled.
+Board creates private `identity.db` beside `local.db` when GitLab sync or linking is enabled.
 Back them up together. A conflicting subject, address or duplicate account
 quarantines the binding, and Board preserves quarantined and retired IDs for
 operator investigation. Investigate those records against the identity providers
 before correcting them. After an upgrade from the email-based preview, users
 must prove their Google subject through the hosted Board.
 
-Set `identity.metrics.enabled=true` to scrape `/metrics` on the board Service's
-cluster-internal `id-metrics` port, 9090. Outside Helm, set
-`BOARD_IDENTITY_METRICS_PORT` to a port reachable only by the scraper. The
-public listener's `/metrics` path serves sync counters.
+Set `identity.metrics.enabled=true` and set `identity.metrics.tokenSecretName`
+to a Secret with a dedicated bearer token in its `token` key. Configure the
+scraper to send that token as a bearer credential to `/metrics` on the board
+Service's cluster-internal `id-metrics` port, 9090. The bearer token controls
+access independently of NetworkPolicy. Outside Helm, set
+`BOARD_IDENTITY_METRICS_PORT` and `BOARD_IDENTITY_METRICS_TOKEN`. The public
+listener's `/metrics` path serves sync counters.
 
 Monitor `board_gitlab_directory_age_seconds` for absence or age above 3,600
 seconds when the exporter is enabled. `board_gitlab_directory_disabled` is 1

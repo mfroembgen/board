@@ -20,13 +20,25 @@ function openIdentityDb(dir: string | null): DatabaseSync {
   return new DatabaseSync(path)
 }
 
-export function identityDbExists(dir: string | null): boolean {
-  return dir !== null && existsSync(join(dir, 'identity.db'))
+function hasBoardHistory(dir: string | null): boolean {
+  if (dir === null) return false
+  const path = join(dir, 'local.db')
+  if (!existsSync(path)) return false
+  try {
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      return db.prepare("SELECT 1 FROM a2_events LIMIT 1").get() !== undefined
+    } finally {
+      db.close()
+    }
+  } catch {
+    return true
+  }
 }
 
 export function resetGitLabDirectory(dir: string | undefined, apiUrl: string | undefined) {
   const source = gitlabDirectorySource(apiUrl)
-  if (!dir || !identityDbExists(dir) || !source) throw new Error('Set BOARD_DIR and the pinned GITLAB_API_URL to reset the GitLab directory')
+  if (!dir || !existsSync(join(dir, 'identity.db')) || !source) throw new Error('Set BOARD_DIR and the pinned GITLAB_API_URL to reset the GitLab directory')
   const db = openIdentityDb(dir)
   try {
     db.exec('PRAGMA busy_timeout = 5000')
@@ -38,7 +50,6 @@ export function resetGitLabDirectory(dir: string | undefined, apiUrl: string | u
 }
 
 export function createIdentityDb(options: IdentityOptions) {
-  if (typeof boardLocal.IdentitySnapshot !== 'function') throw new Error('Identity linking needs a Board package built from the same checkout')
   const source = gitlabDirectorySource(options.gitlabApiUrl)
   const { directoryFile } = options
   if (directoryFile && !source) throw new Error('GitLab directory needs a configured HTTPS GitLab API v4 URL')
@@ -71,8 +82,11 @@ export function createIdentityDb(options: IdentityOptions) {
     const directoryColumns = db.prepare('PRAGMA table_info(gitlab_directory_v2)').all()
     if (!directoryColumns.some(({ name }) => name === 'disabled'))
       db.exec('ALTER TABLE gitlab_directory_v2 ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))')
-    if (directoryFile && source)
-      db.prepare('INSERT INTO gitlab_directory_v2 (source) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM gitlab_directory_v2)').run(source)
+    if (source && !db.prepare('SELECT 1 FROM gitlab_directory_v2 LIMIT 1').get()) {
+      const disabled = hasBoardHistory(options.dir)
+      db.prepare('INSERT INTO gitlab_directory_v2 (source, disabled) VALUES (?, ?)').run(source, Number(disabled))
+      if (disabled) console.warn('[board] GitLab directory disabled until the existing log source is confirmed')
+    }
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
@@ -198,10 +212,11 @@ export function createIdentityDb(options: IdentityOptions) {
     return transaction(() => {
       const current = person(id)
       if (!current || current.status === 'quarantined') return false
+      const at = now()
       if (current.email !== email || (current.subject !== null && current.subject !== subject)) {
-        if (current.subject === subject) {
+        if (current.subject === subject || (current.email === email && currentProof(current, at))) {
           count('quarantined', quarantinePerson.run(id).changes)
-          reconcile(now())
+          reconcile(at)
         }
         return false
       }
@@ -211,7 +226,6 @@ export function createIdentityDb(options: IdentityOptions) {
         reconcile(now())
         return false
       }
-      const at = now()
       prove.run(subject, at, id)
       reconcile(at)
       return true
@@ -236,6 +250,7 @@ export function createIdentityDb(options: IdentityOptions) {
       return currentProof(person(id), now())
     },
     async snapshot(excluded?: ReadonlySet<string>) {
+      if (typeof boardLocal.IdentitySnapshot !== 'function') throw new Error('Identity linking needs a Board package built from the same checkout')
       await refresh()
       const at = now()
       const entries = new Map<string, boardLocal.LinkedPerson & { accounts: boardLocal.LinkedAccount[] }>()

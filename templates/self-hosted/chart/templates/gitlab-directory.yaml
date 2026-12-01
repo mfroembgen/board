@@ -5,7 +5,7 @@
 {{- fail "directory.gitlab.allowedDomains is required" }}
 {{- end }}
 {{- $token := required "directory.gitlab.tokenSecretName is required" $directory.tokenSecretName }}
-{{- if or (eq $token $name) (eq $token .Values.sync.gitlab.secretName) (eq $token .Values.sync.gchat.secretName) (eq $token .Values.identity.googleChat.clientSecretName) }}
+{{- if or (eq $token $name) (eq $token .Values.sync.gitlab.secretName) (eq $token .Values.sync.gchat.secretName) (eq $token .Values.identity.googleChat.clientSecretName) (eq $token .Values.identity.metrics.tokenSecretName) }}
 {{- fail "the GitLab directory token Secret must be dedicated to the exporter" }}
 {{- end }}
 apiVersion: v1

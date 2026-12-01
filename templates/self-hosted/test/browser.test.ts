@@ -566,4 +566,9 @@ test('links Google Chat only for the board session and verified account that req
   subject = '793'
   assert.equal((await fromPage(session, await callback())).status, 303)
   assert.equal(exchanges, 4)
+  subject = '794'
+  assert.equal((await fromPage(session, await callback())).status, 400)
+  assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="pending"/)
+  subject = '793'
+  assert.equal((await fromPage(session, await callback())).status, 400)
 })

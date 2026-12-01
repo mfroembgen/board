@@ -160,3 +160,19 @@ test('a recycled AuthKit principal needs the original Google subject after proof
     db.close()
   }
 })
+
+
+test('counts and removes a still-valid binding when the same email proves a different Google subject', async () => {
+  const db = createIdentityDb({ dir: null, domain: 'example.com' })
+  try {
+    await db.authkit(ADA, email, 'ada')
+    assert.equal(db.linkGoogle(ADA, '8', email), true)
+    assert.equal(db.linkGoogle(ADA, '9', 'other@example.com'), false)
+    assert.equal((await db.snapshot()).person(GOOGLE)?.actor.id, ADA)
+    assert.equal(db.linkGoogle(ADA, '9', email), false)
+    assert.equal((await db.snapshot()).person(GOOGLE), undefined)
+    assert.match(await db.metrics(), /board_identity_bindings_total\{status="quarantined"\} 1/)
+  } finally {
+    db.close()
+  }
+})

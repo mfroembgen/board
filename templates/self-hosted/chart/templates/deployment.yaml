@@ -72,6 +72,11 @@ spec:
             {{- if .Values.identity.metrics.enabled }}
             - name: BOARD_IDENTITY_METRICS_PORT
               value: "9090"
+            - name: BOARD_IDENTITY_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "identity.metrics.tokenSecretName is required" .Values.identity.metrics.tokenSecretName | quote }}
+                  key: token
             {{- end }}
             - name: BOARD_PUBLIC_URL
               value: {{ include "board.url" . | quote }}

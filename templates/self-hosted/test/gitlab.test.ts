@@ -8,7 +8,7 @@ import { board as createBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { drops } from '../src/drops.ts'
 import { gitlab } from '../src/gitlab.ts'
-import { createIdentityDb } from '../src/identity.ts'
+import { createIdentityDb, resetGitLabDirectory } from '../src/identity.ts'
 import { syncFromEnv, type SyncOptions } from '../src/sync.ts'
 import { asAda, board, channel, eventually, inbox, read, thread, until, URL_, type App } from './sync-board.ts'
 
@@ -918,3 +918,48 @@ test('a reassigned GitLab username stops notifying the former owner before they 
   })
   assert.deepEqual(notification, new Map([[`Ask @${former.username}`, false], ['Ask @current-ada', true]]))
 })
+
+
+for (const history of ['first sync tracked with directory off', 'existing unpinned log']) {
+  test(`requires GitLab provenance for ${history}`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'board-gitlab-provenance-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const sync = { gitlab: gitlabSync() }
+    const original = board(sync, undefined, dir)
+    assert.equal((await gitlabHook(original, 'Note Hook', note(1001, 'd1', 'historical note'))).status, 200)
+    const historical = await eventually(async () => {
+      const messages = await channel(original, PROJECT_CHANNEL)
+      return messages.find(({ text }) => text === 'historical note')
+    })
+    const other = 'https://another.example.com/api/v4'
+    const tracked = history === 'first sync tracked with directory off'
+    if (tracked) board({ gitlab: { ...gitlabSync()!, apiUrl: other } }, undefined, dir)
+    else await rm(join(dir, 'identity.db'), { force: true })
+
+    const source = tracked ? other : GITLAB_API
+    const directoryFile = join(dir, 'directory.json')
+    const publish = (source: string) => writeFile(directoryFile, JSON.stringify({
+      version: 2, source, generatedAt: new Date().toISOString(),
+      users: [{ id: 5, username: 'ada', email: 'ada@example.com', googleSubject: '8' }],
+    }))
+    await publish(source)
+    const enabled = board({ gitlab: { ...gitlabSync()!, apiUrl: source } }, { directoryFile }, dir)
+    const proof = createIdentityDb({ dir, domain: 'example.com' })
+    try {
+      await proof.authkit('authkit:user:user_ada', 'ada@example.com', 'ada')
+      assert.equal(proof.linkGoogle('authkit:user:user_ada', '8', 'ada@example.com'), true)
+    } finally {
+      proof.close()
+    }
+    const author = async (app: App) => {
+      type Authored = { id: string; author: { canonicalId?: string } }
+      const { message, replies } = await read<{ message: Authored; replies: Authored[] }>(app, `/messages/${historical.id}`)
+      return [message, ...replies].find(({ id }) => id === historical.id)!.author
+    }
+    assert.equal((await author(enabled)).canonicalId, undefined)
+    if (tracked) assert.throws(() => resetGitLabDirectory(dir, other), /No disabled GitLab directory/)
+    await publish(GITLAB_API)
+    resetGitLabDirectory(dir, GITLAB_API)
+    assert.equal((await author(board(sync, { directoryFile }, dir))).canonicalId, 'authkit:user:user_ada')
+  })
+}

@@ -23,6 +23,7 @@ const app = createApp({
   browser: { clientId: process.env.AUTHKIT_CLIENT_ID || undefined, label: process.env.SIGN_IN_LABEL || undefined },
   sync: syncFromEnv(process.env),
   identity,
+  identityMetricsToken: BOARD_IDENTITY_METRICS_PORT ? env('BOARD_IDENTITY_METRICS_TOKEN') : undefined,
 })
 
 const hostname = env('HOST', '0.0.0.0')
