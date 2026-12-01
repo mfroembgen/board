@@ -101,7 +101,7 @@ export function createApp(options: AppOptions) {
     url: options.url,
     basePath,
     authenticate: async (request) => (await people(request)) ?? (await machines(request)),
-    sync: syncEntries(options.sync ?? {}, options.url, dropped, rootOf),
+    sync: syncEntries(options.sync ?? {}, options.url, dropped, rootOf, resolve),
     watch: triageChannel ? { triage: triage(triageChannel) } : {},
   })
 

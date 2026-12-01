@@ -1,9 +1,11 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createGitLabAdapter, type GitLabAdapter } from '@chat-adapter/gitlab'
 import { DroppedError, type MessageView } from '@vercel/board'
+import type { ResolveIdentities } from '@vercel/board/backend-local'
 import type { ExternalAuthor, Receive, ReceivedEvent, SyncFn, SyncOverrides, SyncProvider, SyncRoot } from '@vercel/board/sync'
 import { chatSdk, type ChatSdkEvent } from '@vercel/board/sync-chat-sdk'
 import { segment } from './channels.ts'
+import { GITLAB_USERNAME } from './directory.ts'
 import type { DropReason, Drops } from './drops.ts'
 
 export type GitLabSync = {
@@ -267,12 +269,19 @@ function sameSecret(expected: string, given: string | null): boolean {
 
 const withoutQuickActions = (markdown: string) => markdown.replace(/^(\s*)\//gm, '$1\\/')
 
+const escapeMarkdown = (text: string) => text.replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g, '\\$&')
+
 const keptOnly = (emit: Receive, projectIds: number[] = []): Receive => (received) => {
   const kept = received.event.kind === 'lifecycle' ? (received.raw as Kept) : null
   return emit({ ...received, raw: { ...kept, projectIds } })
 }
 
-export function gitlab(options: GitLabSync, drops: Drops, threadRoot: (message: string) => Promise<MessageView>): SyncProvider {
+export function gitlab(
+  options: GitLabSync,
+  drops: Drops,
+  threadRoot: (message: string) => Promise<MessageView>,
+  resolveIdentities?: ResolveIdentities,
+): SyncProvider {
   const adapter: GitLabAdapter = createGitLabAdapter({
     token: options.token,
     webhookSecret: options.webhookSecret,
@@ -280,6 +289,8 @@ export function gitlab(options: GitLabSync, drops: Drops, threadRoot: (message: 
     apiUrl: options.apiUrl,
     ...(options.botUserId ? { botUserId: options.botUserId } : {}),
   })
+  const api = new URL(options.apiUrl)
+  const profileBase = api.origin + api.pathname.replace(/\/api\/v4\/?$/, '')
   const excludedPaths = (options.excludedPaths ?? []).map((path) => path.toLowerCase())
   const checkExclusions = excludedPaths.length > 0
   drops.exclusions('gitlab', excludedPaths)
@@ -358,7 +369,19 @@ export function gitlab(options: GitLabSync, drops: Drops, threadRoot: (message: 
       if (root.from !== sync.key || root.origin?.thread !== `${sync.key}:${thread}`) return drops.record('gitlab', 'unimported_target')
       const prefix = excludedPaths.length ? excludedBy(await pathOf(thread.split(':')[0]!)) : undefined
       if (prefix) return drops.record('gitlab', 'excluded_target', prefix)
-      return sync.deliver()
+      const { by, from } = sync.message
+      if (by.profile !== null || !by.principal.startsWith('authkit:user:') || (from !== null && from !== 'board'))
+        return sync.deliver()
+      const identities = await Promise.resolve().then(resolveIdentities).catch(() => undefined)
+      const username = identities?.person(by.actor)?.accounts.find(({ id }) => id.startsWith('gitlab:user:'))?.handle
+      const attribution = username && GITLAB_USERNAME.test(username)
+        ? ` ([@${username.replaceAll('_', '\\_')}](${profileBase}/${encodeURIComponent(username)}), via board)` : ''
+      return sync.deliver({
+        render: ({ author, label, message }) => {
+          const name = escapeMarkdown(author?.name.trim() || author?.handle || label)
+          return `**${name}**${attribution}:\n${message.text}`
+        },
+      })
     }
     const event = sync.event
     const [project, kind, iid] = native(sync.key, event.thread).split(':') as [string, Kind, string]

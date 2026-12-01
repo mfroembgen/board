@@ -42,6 +42,7 @@ export type Principal = {
   kind: PrincipalKind
   /** Its handle, as what verified it says: a host's verifier's, a Vercel login's user ID, a deployment's project. */
   handle: string
+  name?: string
   expiresAt: Date | null
   /** The verified token's claims, so its access can be worked out again later, as a schedule's sends do. Absent for people and the board's own code. */
   facts?: TokenFacts
@@ -610,6 +611,7 @@ export type HostPrincipal = {
    * it as a plain sender. A verifier that knows only an ID gives that.
    */
   handle: string
+  name?: string
   expiresAt?: Date | null
 }
 
@@ -658,5 +660,7 @@ export function hostPrincipal(value: HostPrincipal): Principal {
   if (expiresAt !== null && (!(expiresAt instanceof Date) || Number.isNaN(expiresAt.getTime()))) fail('expiresAt must be a Date or null')
   if (expiresAt !== null && expiresAt.getTime() <= Date.now()) throw unauthorized('token expired')
   const claims: Record<string, number> = expiresAt === null ? {} : { exp: Math.floor(expiresAt.getTime() / 1000) }
-  return { id: value.id, kind: value.kind, handle: value.handle, expiresAt, facts: { issuer: 'host', iss: '', claims } }
+  const name = typeof value.name === 'string' ? value.name.replace(/\s+/g, ' ').trim() : ''
+  const displayName = name && name.length <= 128 && name.isWellFormed() && !name.includes('\0') ? { name } : {}
+  return { id: value.id, kind: value.kind, handle: value.handle, ...displayName, expiresAt, facts: { issuer: 'host', iss: '', claims } }
 }

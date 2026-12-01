@@ -16,7 +16,7 @@ export const ada = await new SignJWT({ sub: 'user_ada' })
   .setExpirationTime('1h')
   .sign(people.privateKey)
 
-export function board(sync: SyncOptions, identity?: AppOptions['identity'], dir?: string) {
+export function board(sync: SyncOptions, identity?: AppOptions['identity'], dir?: string, displayName?: string) {
   return createApp({
     url: URL_,
     dir: dir ?? { memory: true },
@@ -24,7 +24,7 @@ export function board(sync: SyncOptions, identity?: AppOptions['identity'], dir?
       issuer: AUTHKIT,
       domain: 'example.com',
       jwks: peopleJwks,
-      fetch: async () => Response.json({ sub: 'user_ada', email: 'ada@example.com', email_verified: true }),
+      fetch: async () => Response.json({ sub: 'user_ada', email: 'ada@example.com', email_verified: true, name: displayName }),
     },
     sync,
     identity,

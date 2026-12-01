@@ -17,7 +17,7 @@ export type PeopleOptions = {
   observe?: (id: string, email: string | null, handle: string) => Promise<boolean>
 }
 
-type Profile = { sub?: unknown; email?: unknown; email_verified?: unknown }
+type Profile = { sub?: unknown; email?: unknown; email_verified?: unknown; name?: unknown }
 
 const SUB = /^user_[A-Za-z0-9]{1,100}$/
 
@@ -77,7 +77,10 @@ export function authkitPeople(options: PeopleOptions): Authenticate {
 
     // No `expiresAt`: the board would keep it with what a person schedules or registers, and cancel those
     // once a minutes-long access token expired. Each request still brings a token this verifies.
-    const principal: HostPrincipal = { id, kind: 'person', handle: email.slice(0, -domain.length) }
+    const principal: HostPrincipal = {
+      id, kind: 'person', handle: email.slice(0, -domain.length),
+      ...(typeof profile.name === 'string' ? { name: profile.name } : {}),
+    }
     const observed = await options.observe?.(id, emailAddress(email), principal.handle)
     if (observed !== false) {
       for (const [token, entry] of known) if (entry.until <= Date.now()) known.delete(token)

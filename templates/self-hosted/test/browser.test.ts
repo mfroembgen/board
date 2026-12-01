@@ -118,7 +118,7 @@ test('signing in starts at AuthKit with PKCE, for the board as the resource, in 
   assert.equal(params.client_id, CLIENT)
   assert.equal(params.redirect_uri, `${ORIGIN}/sign-in/callback`)
   assert.equal(params.resource, URL_)
-  assert.equal(params.scope, 'openid email offline_access')
+  assert.equal(params.scope, 'openid profile email offline_access')
   assert.equal(params.response_type, 'code')
   assert.equal(params.code_challenge_method, 'S256')
   assert.match(params.code_challenge ?? '', /^[\w-]{43}$/)

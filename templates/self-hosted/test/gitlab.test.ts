@@ -357,12 +357,12 @@ test('a reply sent to GitLab runs no quick action, whichever line it puts one on
   const sent = await eventually(async () => bodies.find((body) => body.includes('thanks')))
   const markdown = (JSON.parse(sent) as { body: string }).body
   assert.doesNotMatch(markdown, /^\s*\//m)
-  assert.equal(markdown, '**ada**: /close\nthanks\n  \\/label ~bug\n\n\\/approve')
+  assert.equal(markdown, '**ada**:\n\\/close\nthanks\n  \\/label ~bug\n\n\\/approve')
 
   const reply = (await thread(app, root.id)).replies.find((message) => message.text.startsWith('/close'))!
   await asAda(app, 'POST', `/messages/${reply.id}/edit`, { text: 'thanks\n/merge' })
   const edited = await eventually(async () => bodies.find((body) => body.includes('merge')))
-  assert.equal((JSON.parse(edited) as { body: string }).body, '**ada**: thanks\n\\/merge')
+  assert.equal((JSON.parse(edited) as { body: string }).body, '**ada**:\nthanks\n\\/merge')
 })
 
 test('a new thread from GitLab is labelled for triage and announced', async () => {
@@ -838,20 +838,20 @@ test('a merge request whose target moved into an excluded group is dropped at on
 })
 
 
-test('GitLab copies and imports match the disabled board, and disabled notifications match literal text', async () => {
+test('a GitLab note names the board author and links only an active GitLab account', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'board-provider-parity-'))
   const directoryFile = join(dir, 'directory.json')
   await writeFile(directoryFile, JSON.stringify({
     version: 2, source: GITLAB_API, generatedAt: new Date().toISOString(),
-    users: [{ id: 5, username: 'ada', email: 'ada@example.com', googleSubject: '8' }],
+    users: [{ id: 5, username: 'ada-gitlab', email: 'ada@example.com', googleSubject: '8' }],
   }))
   const identities = createIdentityDb({ dir, directoryFile, gitlabApiUrl: GITLAB_API, domain: 'example.com' })
   await identities.authkit('authkit:user:user_ada', 'ada@example.com', 'ada')
   assert.equal(identities.linkGoogle('authkit:user:user_ada', '8', 'ada@example.com'), true)
   identities.close()
-  async function evidence(enabled: boolean) {
+  async function evidence(enabled: boolean, displayName?: string) {
     const sync = { gitlab: gitlabSync() }
-    const app = enabled ? board(sync, { directoryFile }, dir) : board(sync)
+    const app = enabled ? board(sync, { directoryFile }, dir, displayName) : board(sync, undefined, undefined, displayName)
     const incoming = 'Please ask @ada about this'
     assert.equal((await gitlabHook(app, 'Note Hook', note(1001, 'd1', incoming))).status, 200)
     const root = await mergeRequestRoot(app)
@@ -866,9 +866,16 @@ test('GitLab copies and imports match the disabled board, and disabled notificat
     return { imported: imported.message?.text, outbound: (JSON.parse(sent) as { body: string }).body }
   }
   try {
-    const disabled = await evidence(false)
-    assert.deepEqual(disabled, { imported: 'Please ask @ada about this', outbound: '**ada**: Confirmed: Ada and @nobody' })
-    assert.deepEqual(await evidence(true), disabled)
+    const imported = 'Please ask @ada about this'
+    const text = 'Confirmed: Ada and @nobody'
+    const name = 'Ada *Example* @someone'
+    const escaped = 'Ada \\*Example\\* \\@someone'
+    assert.deepEqual(await evidence(true, name), {
+      imported,
+      outbound: `**${escaped}** ([@ada-gitlab](https://gitlab.test/ada-gitlab), via board):\n${text}`,
+    })
+    assert.deepEqual(await evidence(false, name), { imported, outbound: `**${escaped}**:\n${text}` })
+    assert.deepEqual(await evidence(false), { imported, outbound: `**ada**:\n${text}` })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

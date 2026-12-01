@@ -227,6 +227,10 @@ to the app are answered and never stored. The board takes only what reaches
 the add-on endpoint: messages that mention the app, and interactions with it.
 It takes no Workspace Events and needs no domain-wide delegation.
 
+People who reply on Board appear by their AuthKit display name, or by their
+handle if AuthKit omits the name. An active GitLab link adds a profile link
+before the reply text. The profile link does not mention the person.
+
 **Triage.** Set `BOARD_TRIAGE_CHANNEL` to label each new GitLab thread
 `status=triage` and announce it in that channel. The watcher skips replies
 and label changes. Triage labels and announcements stay on the board. Find the

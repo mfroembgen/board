@@ -247,7 +247,7 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
       response_type: 'code',
       client_id: client,
       redirect_uri: redirectUri,
-      scope: 'openid email offline_access',
+      scope: 'openid profile email offline_access',
       state,
       resource: options.url,
       code_challenge: createHash('sha256').update(verifier).digest('base64url'),
