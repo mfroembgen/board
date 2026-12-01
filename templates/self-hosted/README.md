@@ -415,8 +415,7 @@ notify:
 
 Outside Helm, set `BOARD_NOTIFY_TARGETS` to a comma-separated list such as
 `inbox,support`. For each target, set `BOARD_NOTIFY_<NAME>_URL` to its HTTPS
-webhook URL and `BOARD_NOTIFY_<NAME>_TAILS` to one expression per line. Move
-existing single-webhook settings to a named target before upgrading. Target
+webhook URL and `BOARD_NOTIFY_<NAME>_TAILS` to one expression per line. Target
 names start with a lowercase letter and contain up to 40 lowercase letters,
 digits or hyphens. In environment variable names, uppercase the name and
 replace hyphens with underscores. Set `BOARD_NOTIFY_<NAME>_IGNORE_PRINCIPAL` to
@@ -429,6 +428,35 @@ share recent deliveries in the running process. An event that matches multiple
 targets goes to each target. The board gives each endpoint five seconds to
 respond and retries network errors and responses outside the 2xx range.
 Receivers can use the cursor to identify repeat deliveries.
+
+### Upgrade from one webhook
+
+Move the existing Secret, expressions, and ignored principal to one named
+target. Upgrade the values, chart, and image together. Named targets use new
+watcher IDs, so the new process cannot deliver retries queued under old IDs.
+
+Pause message writers, including integrations and schedules, while the old
+board keeps running. On the old self-hosted 0.57.0 board, run this in the
+container with its data volume mounted. Wait for it to print `0`, then upgrade
+and resume writers.
+
+```bash
+node --input-type=module - <<'JS'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+const db = new DatabaseSync(join(process.env.BOARD_DIR || '.board', 'local.db'), { readOnly: true })
+const { pending } = db.prepare(`
+  SELECT count(*) AS pending FROM a2_cursors
+  WHERE head IS NOT NULL AND (
+    (session_id = 'board' || char(31) || 'board' AND consumer = 'board-watchers') OR
+    (session_id GLOB ('board-watch' || char(31) || 'watch:notify-*') AND consumer = 'board-watch')
+  )
+`).get()
+console.log(pending)
+db.close()
+JS
+```
 
 ## Deploy it
 
