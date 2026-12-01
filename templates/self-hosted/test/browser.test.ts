@@ -62,7 +62,7 @@ function setup(options: { dir?: string; clientId?: string; url?: string; identit
       return Response.json({ error: 'invalid_grant' }, { status: 400 })
     return Response.json({ access_token: await sign(issued.sub, issued.lifetime, url), refresh_token: `refresh:${issued.sub}` })
   }
-  const app = createApp({
+  const { fetch: app } = createApp({
     url,
     dir: options.dir ?? { memory: true },
     people: { issuer: AUTHKIT, domain: 'example.com', jwks, fetch: authkit },

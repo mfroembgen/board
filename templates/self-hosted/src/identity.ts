@@ -1,4 +1,4 @@
-import { closeSync, mkdirSync, openSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import * as boardLocal from '@vercel/board/backend-local'
@@ -8,7 +8,7 @@ const GOOGLE_PROOF_MAX_AGE = 30 * 24 * 60 * 60 * 1000
 
 type BindingStatus = 'pending' | 'linked' | 'quarantined'
 type Person = { id: string; handle: string; email: string | null; subject: string | null; oauth_proof_at: number | null; status: BindingStatus }
-type GitLabAccount = { id: number; canonical: string }
+type GitLabAccount = { id: number; canonical: string; handle: string }
 
 export type IdentityOptions = { directoryFile?: string; gitlabApiUrl?: string; domain: string; dir: string | null; clock?: () => number }
 
@@ -20,8 +20,29 @@ function openIdentityDb(dir: string | null): DatabaseSync {
   return new DatabaseSync(path)
 }
 
+export function identityDbExists(dir: string | null): boolean {
+  return dir !== null && existsSync(join(dir, 'identity.db'))
+}
+
+export function resetGitLabDirectory(dir: string | undefined, apiUrl: string | undefined) {
+  const source = gitlabDirectorySource(apiUrl)
+  if (!dir || !identityDbExists(dir) || !source) throw new Error('Set BOARD_DIR and the pinned GITLAB_API_URL to reset the GitLab directory')
+  const db = openIdentityDb(dir)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    const result = db.prepare('UPDATE gitlab_directory_v2 SET disabled = 0, generated = NULL WHERE source = ? AND disabled = 1').run(source)
+    if (!result.changes) throw new Error('No disabled GitLab directory for that API URL')
+  } finally {
+    db.close()
+  }
+}
+
 export function createIdentityDb(options: IdentityOptions) {
   if (typeof boardLocal.IdentitySnapshot !== 'function') throw new Error('Identity linking needs a Board package built from the same checkout')
+  const source = gitlabDirectorySource(options.gitlabApiUrl)
+  const { directoryFile } = options
+  if (directoryFile && !source) throw new Error('GitLab directory needs a configured HTTPS GitLab API v4 URL')
+
   const db = openIdentityDb(options.dir)
   const now = options.clock ?? Date.now
   const domain = options.domain.toLowerCase()
@@ -38,25 +59,33 @@ export function createIdentityDb(options: IdentityOptions) {
       seen INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', canonical TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS gitlab_account_v2_subject ON gitlab_account_v2 (subject, status);
-    CREATE TABLE IF NOT EXISTS gitlab_directory_v2 (source TEXT PRIMARY KEY, generated INTEGER) STRICT;
+    CREATE TABLE IF NOT EXISTS gitlab_directory_v2 (
+      source TEXT PRIMARY KEY, generated INTEGER, disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS binding_observations (status TEXT PRIMARY KEY, count INTEGER NOT NULL) STRICT;
   `)
   db.exec('BEGIN IMMEDIATE')
   try {
     const columns = db.prepare('PRAGMA table_info(google_person)').all()
     if (!columns.some(({ name }) => name === 'oauth_proof_at')) db.exec('ALTER TABLE google_person ADD COLUMN oauth_proof_at INTEGER')
+    const directoryColumns = db.prepare('PRAGMA table_info(gitlab_directory_v2)').all()
+    if (!directoryColumns.some(({ name }) => name === 'disabled'))
+      db.exec('ALTER TABLE gitlab_directory_v2 ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))')
+    if (directoryFile && source)
+      db.prepare('INSERT INTO gitlab_directory_v2 (source) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM gitlab_directory_v2)').run(source)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
     db.close()
     throw error
   }
-  const source = gitlabDirectorySource(options.gitlabApiUrl)
-  if (options.directoryFile && !source) throw new Error('GitLab directory needs a configured HTTPS GitLab API v4 URL')
-  if (options.directoryFile && source)
-    db.prepare('INSERT INTO gitlab_directory_v2 (source) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM gitlab_directory_v2)').run(source)
-  const directoryFile = db.prepare('SELECT source FROM gitlab_directory_v2').get()?.source === source ? options.directoryFile : undefined
-  if (options.directoryFile && !directoryFile) console.warn('[board] GitLab directory is disabled because its API URL changed')
+  const disableDirectory = db.prepare('UPDATE gitlab_directory_v2 SET disabled = 1 WHERE source <> ? AND disabled = 0')
+  const directoryDisabled = db.prepare('SELECT disabled FROM gitlab_directory_v2 LIMIT 1')
+  function observeSource(found: string) {
+    if (disableDirectory.run(found).changes)
+      console.warn('[board] GitLab directory disabled because its API URL changed')
+  }
+  if (options.gitlabApiUrl) observeSource(source ?? '')
 
   const getPerson = db.prepare('SELECT * FROM google_person WHERE id = ?')
   const observePerson = db.prepare(`
@@ -68,7 +97,7 @@ export function createIdentityDb(options: IdentityOptions) {
   const quarantineRivals = db.prepare("UPDATE google_person SET status = 'quarantined' WHERE subject = ? AND status <> 'quarantined'")
   const rival = db.prepare('SELECT id FROM google_person WHERE subject = ? AND id <> ? LIMIT 1')
 
-  const directoryAt = db.prepare('SELECT generated FROM gitlab_directory_v2 WHERE source = ?')
+  const directoryAt = db.prepare('SELECT generated FROM gitlab_directory_v2 WHERE source = ? AND disabled = 0')
   const saveDirectory = db.prepare('UPDATE gitlab_directory_v2 SET generated = ? WHERE source = ?')
   const existingGitLab = db.prepare('SELECT status FROM gitlab_account_v2 WHERE id = ?')
   const observeGitLab = db.prepare(`
@@ -101,7 +130,7 @@ export function createIdentityDb(options: IdentityOptions) {
       AND person.status = 'linked' AND account.subject = person.subject AND account.email = person.email
   `)
   const people = db.prepare("SELECT * FROM google_person WHERE email IS NOT NULL AND status = 'linked' AND oauth_proof_at >= ?")
-  const linked = db.prepare("SELECT id, canonical FROM gitlab_account_v2 WHERE status = 'linked' AND seen = ?")
+  const linked = db.prepare("SELECT id, canonical, handle FROM gitlab_account_v2 WHERE status = 'linked' AND seen = ?")
   const countBinding = db.prepare(`
     INSERT INTO binding_observations VALUES (?, ?)
     ON CONFLICT (status) DO UPDATE SET count = count + excluded.count
@@ -130,15 +159,22 @@ export function createIdentityDb(options: IdentityOptions) {
 
   function reconcile(at: number) {
     count('quarantined', quarantineGitLab.run().changes)
-    if (directoryFile) linkGitLab.run(at - DIRECTORY_MAX_AGE)
+    if (directoryFile && source && directoryAt.get(source)) linkGitLab.run(at - DIRECTORY_MAX_AGE)
   }
 
   function accept(snapshot: GitLabDirectory) {
+    if (snapshot.source !== source) {
+      observeSource(snapshot.source)
+      invalidSnapshots += 1
+      return
+    }
     const generated = Date.parse(snapshot.generatedAt)
     const at = now()
     if (at - generated > DIRECTORY_MAX_AGE) return
     transaction(() => {
-      const previous = directoryAt.get(snapshot.source)?.generated
+      const directory = directoryAt.get(snapshot.source)
+      if (!directory) return
+      const previous = directory.generated
       if (typeof previous === 'number' && previous >= generated) return
       for (const { id, username, email, googleSubject } of snapshot.users) {
         if (domainOf(email) !== domain) continue
@@ -152,7 +188,7 @@ export function createIdentityDb(options: IdentityOptions) {
     })
   }
 
-  const refresh = directoryFile && source ? readDirectory(directoryFile, source, accept, () => {
+  const refresh = directoryFile && source ? readDirectory(directoryFile, accept, () => {
     invalidSnapshots += 1
     console.warn('[board] rejected a GitLab directory snapshot')
   }, now) : () => Promise.resolve()
@@ -199,18 +235,18 @@ export function createIdentityDb(options: IdentityOptions) {
     googleLinked(id: string) {
       return currentProof(person(id), now())
     },
-    async snapshot() {
+    async snapshot(excluded?: ReadonlySet<string>) {
       await refresh()
       const at = now()
       const entries = new Map<string, boardLocal.LinkedPerson & { accounts: boardLocal.LinkedAccount[] }>()
       for (const { id, handle, subject } of people.all(at - GOOGLE_PROOF_MAX_AGE) as Person[]) {
-        if (!subject) continue
+        if (!subject || excluded?.has(id)) continue
         entries.set(id, { actor: { id, handle, name: handle, avatar: null }, accounts: [{ id: `gchat:user:users/${subject}` }] })
       }
       const generated = directoryFile && source ? directoryAt.get(source)?.generated : undefined
       if (typeof generated === 'number' && at - generated <= DIRECTORY_MAX_AGE) {
-        for (const { id, canonical } of linked.all(generated) as GitLabAccount[])
-          entries.get(canonical)?.accounts.push({ id: `gitlab:user:${id}` })
+        for (const { id, canonical, handle } of linked.all(generated) as GitLabAccount[])
+          entries.get(canonical)?.accounts.push({ id: `gitlab:user:${id}`, handle })
       }
       return new boardLocal.IdentitySnapshot([...entries.values()])
     },
@@ -221,6 +257,7 @@ export function createIdentityDb(options: IdentityOptions) {
       const counts = new Map(bindingCounts.all().map(({ status, count }) => [status, count]))
       return [
         ...age,
+        `board_gitlab_directory_disabled ${directoryDisabled.get()?.disabled ?? 0}`,
         `board_gitlab_directory_rejected_total ${invalidSnapshots}`,
         '# TYPE board_identity_bindings_total counter',
         ...['pending', 'quarantined'].map((status) => `board_identity_bindings_total{status="${status}"} ${counts.get(status) ?? 0}`),

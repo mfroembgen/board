@@ -43,7 +43,7 @@ export function directoryUser(value: unknown): DirectoryUser {
   return { id, username, email, googleSubject }
 }
 
-export function parseDirectory(json: string, expectedSource: string, at = Date.now()): GitLabDirectory {
+export function parseDirectory(json: string, expectedSource?: string, at = Date.now()): GitLabDirectory {
   if (Buffer.byteLength(json) > DIRECTORY_MAX_BYTES) throw new Error('GitLab directory exceeds its size limit')
   let value: unknown
   try {
@@ -51,9 +51,10 @@ export function parseDirectory(json: string, expectedSource: string, at = Date.n
   } catch {
     throw new Error('GitLab directory is not valid JSON')
   }
-  const { version, source, generatedAt, users } = record(value) ?? {}
+  const { version, source: rawSource, generatedAt, users } = record(value) ?? {}
+  const source = gitlabDirectorySource(rawSource)
   const timestamp = typeof generatedAt === 'string' ? Date.parse(generatedAt) : NaN
-  if (version !== 2 || source !== expectedSource || gitlabDirectorySource(source) !== source || typeof generatedAt !== 'string' || !Number.isFinite(timestamp) || timestamp > at + 60_000
+  if (version !== 2 || !source || rawSource !== source || (expectedSource !== undefined && source !== expectedSource) || typeof generatedAt !== 'string' || !Number.isFinite(timestamp) || timestamp > at + 60_000
       || new Date(timestamp).toISOString() !== generatedAt || !Array.isArray(users))
     throw new Error('GitLab directory has an invalid envelope')
   const rows = users.map(directoryUser)
@@ -65,10 +66,10 @@ export function parseDirectory(json: string, expectedSource: string, at = Date.n
     previous = id
     names.add(name)
   }
-  return { version, source: expectedSource, generatedAt, users: rows }
+  return { version, source, generatedAt, users: rows }
 }
 
-export function readDirectory(path: string, source: string, accept: (snapshot: GitLabDirectory) => void, report: () => void, now = Date.now) {
+export function readDirectory(path: string, accept: (snapshot: GitLabDirectory) => void, report: () => void, now = Date.now) {
   let last = ''
   let current: Promise<void> | undefined
   async function refresh() {
@@ -83,7 +84,7 @@ export function readDirectory(path: string, source: string, accept: (snapshot: G
       const json = await readFile(path, 'utf8')
       let snapshot: GitLabDirectory
       try {
-        snapshot = parseDirectory(json, source, now())
+        snapshot = parseDirectory(json, undefined, now())
       } catch {
         last = stamp
         return report()

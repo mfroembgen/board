@@ -28,7 +28,7 @@ export function board(sync: SyncOptions, identity?: AppOptions['identity'], dir?
     },
     sync,
     identity,
-  })
+  }).fetch
 }
 
 export type App = ReturnType<typeof board>

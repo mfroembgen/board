@@ -84,15 +84,21 @@ jobs:
           set -- --set host=board.example.com,authkitIssuer=https://tenant.authkit.app,teamDomain=example.com
           helm lint --strict chart "$@"
           helm template board chart "$@" > /tmp/board.yaml
-          if grep -q 'kind: CronJob' /tmp/board.yaml; then exit 1; fi
+          if grep -qE 'kind: CronJob|name: id-metrics' /tmp/board.yaml; then exit 1; fi
           directory='directory.gitlab.enabled=true,directory.gitlab.tokenSecretName=directory-token,directory.gitlab.allowedDomains[0]=example.com,sync.gitlab.apiUrl=https://gitlab.example.com/api/v4'
-          helm lint --strict chart "$@" --set "$directory"
+          helm lint --strict chart "$@" --set "$directory" --set identity.metrics.enabled=true
+          helm template board chart "$@" --set identity.metrics.enabled=true --show-only templates/service.yaml > /tmp/metrics-service.yaml
+          helm template board chart "$@" --set identity.metrics.enabled=true --show-only templates/ingress.yaml > /tmp/metrics-ingress.yaml
+          grep -F 'targetPort: id-metrics' /tmp/metrics-service.yaml
+          if grep -q 'id-metrics' /tmp/metrics-ingress.yaml; then exit 1; fi
           helm template board chart "$@" --set "$directory" --show-only templates/gitlab-directory.yaml > /tmp/directory.yaml
           helm template board chart "$@" --set "$directory" --show-only templates/deployment.yaml > /tmp/directory-deployment.yaml
           grep -F 'resourceNames: ["board-gitlab-directory"]' /tmp/directory.yaml
           grep -F 'verbs: ["get", "update", "patch"]' /tmp/directory.yaml
           grep -F 'secretName: "directory-token"' /tmp/directory.yaml
           grep -F 'secretName: board-gitlab-directory' /tmp/directory-deployment.yaml
+          helm template board chart "$@" --set identity.metrics.enabled=true --show-only templates/deployment.yaml > /tmp/metrics-deployment.yaml
+          grep -F 'name: BOARD_IDENTITY_METRICS_PORT' /tmp/metrics-deployment.yaml
           if grep -Fq 'directory-token' /tmp/directory-deployment.yaml; then exit 1; fi
           image="ghcr.io/mfroembgen/board:$VERSION"
           digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef

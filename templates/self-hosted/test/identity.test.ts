@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { DIRECTORY_MAX_AGE, type DirectoryUser } from '../src/directory.ts'
-import { createIdentityDb } from '../src/identity.ts'
+import { createIdentityDb, resetGitLabDirectory } from '../src/identity.ts'
 
 const ADA = 'authkit:user:user_ada'
 const GITLAB = 'gitlab:user:7'
@@ -13,7 +14,7 @@ const SOURCE = 'https://gitlab.example.com/api/v4'
 const email = 'ada@example.com'
 const user = { id: 7, username: 'older-ada', email, googleSubject: '8' }
 
-test('requires a Google subject proof and the right instance, then drops GitLab projection after the snapshot expires', async () => {
+test('requires a Google subject proof and drops GitLab projection after the snapshot expires', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'board-identities-'))
   const directoryFile = join(dir, 'directory.json')
   let now = Date.now() - 1000
@@ -29,20 +30,12 @@ test('requires a Google subject proof and the right instance, then drops GitLab 
   try {
     await db.authkit(ADA, email, 'ada')
     assert.equal(db.googleLinked(ADA), false)
-    await publish([user], 'https://another.example.com/api/v4')
-    assert.equal(db.linkGoogle(ADA, '8', email), true)
-    assert.equal((await db.snapshot()).person(GITLAB), undefined)
-    assert.match(await db.metrics(), /board_gitlab_directory_rejected_total 1/)
     await publish([user])
+    assert.equal((await db.snapshot()).person(GITLAB), undefined)
+    assert.equal(db.linkGoogle(ADA, '8', email), true)
     let snapshot = await db.snapshot()
     assert.equal(snapshot.person(GITLAB)?.actor.id, ADA)
     assert.equal(snapshot.person(GOOGLE)?.actor.id, ADA)
-    db.close()
-    db = open('https://another.example.com/api/v4')
-    assert.equal((await db.snapshot()).person(GITLAB), undefined)
-    db.close()
-    db = open()
-    assert.equal((await db.snapshot()).person(GITLAB)?.actor.id, ADA)
     now += DIRECTORY_MAX_AGE + 1
     snapshot = await db.snapshot()
     assert.equal(snapshot.person(GITLAB), undefined)
@@ -59,6 +52,64 @@ test('requires a Google subject proof and the right instance, then drops GitLab 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+for (const change of ['snapshot', 'configuration'] as const) {
+  test(`latches a GitLab ${change} change across restarts until the pinned instance is reset`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'board-instance-pin-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const directoryFile = join(dir, 'directory.json')
+    const other = 'https://another.example.com/api/v4'
+    const prior = new DatabaseSync(join(dir, 'identity.db'))
+    prior.exec('CREATE TABLE gitlab_directory_v2 (source TEXT PRIMARY KEY, generated INTEGER) STRICT')
+    prior.prepare('INSERT INTO gitlab_directory_v2 (source) VALUES (?)').run(SOURCE)
+    prior.close()
+    let clock = Date.now()
+    const publish = async (source: string, username = user.username) => {
+      const staged = directoryFile + '.next'
+      await writeFile(staged, JSON.stringify({
+        version: 2, source, generatedAt: new Date(clock++).toISOString(), users: [{ ...user, username }],
+      }))
+      await rename(staged, directoryFile)
+    }
+    const open = (gitlabApiUrl = SOURCE + '/', file: string | null = directoryFile) =>
+      createIdentityDb({ dir, domain: 'example.com', directoryFile: file ?? undefined, gitlabApiUrl, clock: () => clock })
+    let db = open()
+    try {
+      await publish(SOURCE)
+      await db.authkit(ADA, email, 'ada')
+      assert.equal(db.linkGoogle(ADA, '8', email), true)
+      assert.equal((await db.snapshot()).person(GITLAB)?.actor.id, ADA)
+      const renamed = 'current-ada'
+      await publish(SOURCE, renamed)
+      const linked = (await db.snapshot()).person(GITLAB)
+      assert.deepEqual(linked?.accounts.find(({ id }) => id === GITLAB), { id: GITLAB, handle: renamed })
+      if (change === 'snapshot') {
+        await publish(other)
+        assert.equal((await db.snapshot()).person(GITLAB), undefined)
+        assert.match(await db.metrics(), /board_gitlab_directory_rejected_total 1/)
+      } else {
+        db.close()
+        db = open(other, null)
+      }
+      assert.equal((await db.snapshot()).person(GITLAB), undefined)
+      assert.match(await db.metrics(), /board_gitlab_directory_disabled 1/)
+      await publish(SOURCE)
+      assert.equal((await db.snapshot()).person(GITLAB), undefined)
+      db.close()
+      db = open()
+      assert.equal((await db.snapshot()).person(GITLAB), undefined)
+      assert.equal((await db.snapshot()).person(GOOGLE)?.actor.id, ADA)
+      assert.throws(() => resetGitLabDirectory(dir, other), /No disabled GitLab directory/)
+      db.close()
+      resetGitLabDirectory(dir, SOURCE + '/')
+      db = open()
+      assert.equal((await db.snapshot()).person(GITLAB)?.actor.id, ADA)
+      assert.match(await db.metrics(), /board_gitlab_directory_disabled 0/)
+    } finally {
+      db.close()
+    }
+  })
+}
 
 test('leaves a recycled address unbound and quarantines inconsistent claims for the same subject', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'board-subjects-'))

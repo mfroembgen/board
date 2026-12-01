@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, mock, test, type TestContext } from 'node:test'
@@ -872,4 +872,49 @@ test('GitLab copies and imports match the disabled board, and disabled notificat
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+
+test('a reassigned GitLab username stops notifying the former owner before they post again', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-gitlab-rename-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const directoryFile = join(dir, 'directory.json')
+  const former = { id: 5, username: 'former-ada', email: 'ada@example.com', googleSubject: '8' }
+  const publish = async (changed: boolean) => {
+    const users = changed
+      ? [{ ...former, username: 'current-ada' }, { id: 6, username: former.username, email: 'bo@example.com', googleSubject: null }]
+      : [former]
+    const staged = directoryFile + '.next'
+    const generatedAt = new Date(Date.now() + Number(changed) * 1000).toISOString()
+    await writeFile(staged, JSON.stringify({ version: 2, source: GITLAB_API, generatedAt, users }))
+    await rename(staged, directoryFile)
+  }
+  await publish(false)
+  const db = createIdentityDb({ dir, directoryFile, gitlabApiUrl: GITLAB_API, domain: 'example.com' })
+  try {
+    await db.authkit('authkit:user:user_ada', former.email, 'ada')
+    assert.equal(db.linkGoogle('authkit:user:user_ada', '8', former.email), true)
+  } finally {
+    db.close()
+  }
+  const app = board({ gitlab: gitlabSync() }, { directoryFile }, dir)
+  const original = note(1001, 'd1', 'A first comment')
+  original.user.username = former.username
+  assert.equal((await gitlabHook(app, 'Note Hook', original)).status, 200)
+  const root = await mergeRequestRoot(app)
+  await until(app, root.id, (view) => view.replies.some((reply) => reply.text === 'A first comment'))
+  await publish(true)
+  const handles = [former.username, 'current-ada']
+  for (const [index, handle] of handles.entries()) {
+    const comment = note(1002 + index, 'd1', `Ask @${handle}`)
+    comment.user = { ...comment.user, id: 6, username: former.username, name: 'Bo' }
+    comment.object_attributes.author_id = 6
+    assert.equal((await gitlabHook(app, 'Note Hook', comment)).status, 200)
+  }
+  const notification = await eventually(async () => {
+    const { events } = await read<{ events: { type: string; message?: { text: string }; mentionsViewer?: boolean }[] }>(app, '/events?after=0')
+    const pings = events.filter((event) => event.type === 'message.posted' && event.message?.text.startsWith('Ask '))
+    return pings.length === 2 ? new Map(pings.map((event) => [event.message!.text, event.mentionsViewer])) : undefined
+  })
+  assert.deepEqual(notification, new Map([[`Ask @${former.username}`, false], ['Ask @current-ada', true]]))
 })

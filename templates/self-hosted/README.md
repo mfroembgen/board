@@ -258,15 +258,20 @@ through the hosted Board. Board links the AuthKit principal to Google's stable
 by their `google_oauth2` external UID. Verified email must agree across the
 accounts. People who skip the Google link keep their separate provider actors.
 Only readers with access to every channel see linked names, aliases, and
-expanded author and mention filters. Scoped readers see source actors. Board notifications match the board actor
-and linked source IDs or handles in text the person can read. The source
-actor owns edits and deletions. Sync copies and imports follow the same rules
-with or without identity links.
+expanded author and mention filters. Scoped readers see source actors.
+Completion inserts the AuthKit actor ID for a linked person and the source
+actor ID for an unlinked account. Board notifications can also match linked
+source IDs and current handles. The source actor owns edits and deletions.
+Sync uses source actors for rendering and settlement. If a remote HTTP sync is
+registered, Board uses source actors for reads and notifications too.
 
 ### GitLab directory
 
-Give a dedicated GitLab automation account a token scoped to `read_user`.
-Add `admin_mode` if the instance requires it. Check that the account can read
+Use a dedicated [GitLab Auditor](https://docs.gitlab.com/administration/auditor_users/)
+or administrator account with a token scoped to `read_user`. GitLab returns
+only public fields for other users when an ordinary account calls the Users
+API, even with `read_user`. Add `admin_mode` for an administrator if the
+instance requires it. Check that the account can read
 private primary email, confirmation timestamps and the `identities` array from
 `GET /api/v4/users`. The exporter uses `google_oauth2.extern_uid` as the Google
 subject. A GitLab user without that identity stays separate.
@@ -304,9 +309,26 @@ The Deployment reads the optional volume at `BOARD_GITLAB_DIRECTORY_FILE`,
 which the chart sets to `/var/run/board-directory/directory.json`. Kubernetes
 refreshes the mount. Board uses the source actor for a GitLab account once its
 last accepted snapshot is over an hour old. A newer snapshot that omits a
-previously seen account retires its binding. If the configured API URL
-changes, Board stops using the saved GitLab links because numeric IDs can
-repeat on another instance.
+previously seen account retires its binding. Board pins the configured API URL
+in `identity.db` when you first enable the directory. A different configured
+URL or snapshot source disables GitLab projection across restarts. GitLab
+account IDs can repeat across instances.
+
+To recover, restore the pinned API URL and an export from that instance. Check
+that the board log contains only that instance's GitLab history. If the board
+imported from a different instance, restore the matching board log from backup
+before resetting. Use a new board to sync a different instance.
+
+Run this inside the board container from `/app`, with `BOARD_DIR` and
+`GITLAB_API_URL` set to the existing data directory and pinned URL. Restart
+the board afterward to load the restored snapshot.
+
+```bash
+node --input-type=module -e '
+  import { resetGitLabDirectory } from "./src/identity.ts"
+  resetGitLabDirectory(process.env.BOARD_DIR, process.env.GITLAB_API_URL)
+'
+```
 
 ### Google Chat
 
@@ -338,11 +360,17 @@ operator investigation. Investigate those records against the identity providers
 before correcting them. After an upgrade from the email-based preview, users
 must prove their Google subject through the hosted Board.
 
+Set `identity.metrics.enabled=true` to scrape `/metrics` on the board Service's
+cluster-internal `id-metrics` port, 9090. Outside Helm, set
+`BOARD_IDENTITY_METRICS_PORT` to a port reachable only by the scraper. The
+public listener's `/metrics` path serves sync counters.
+
 Monitor `board_gitlab_directory_age_seconds` for absence or age above 3,600
-seconds when the exporter is enabled. `board_gitlab_directory_rejected_total`
-tracks rejected snapshots. `board_identity_bindings_total` counts pending and
+seconds when the exporter is enabled. `board_gitlab_directory_disabled` is 1
+after an instance mismatch. `board_gitlab_directory_rejected_total` tracks
+rejected snapshots. `board_identity_bindings_total` counts pending and
 quarantined observations. `board_identity_accounts` reports current counts by
-source and status. These metrics carry no account identifiers.
+source and status.
 
 ## Deploy it
 
