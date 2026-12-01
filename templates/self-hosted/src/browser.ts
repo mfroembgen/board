@@ -35,6 +35,7 @@ type Session = {
   ended: AbortController
   deadline?: ReturnType<typeof setTimeout>
   refreshing?: Promise<string | null>
+  googleLinked?: string
 }
 type SavedClient = { issuer?: string; redirectUri?: string; clientId?: unknown }
 type Pending = { state: string; verifier: string; to: string; clientId: string }
@@ -94,7 +95,7 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
   const html = (status: number, body: string, headers: Headers = new Headers(), policy = PAGE_POLICY) => {
     const page = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy, 'referrer-policy': 'same-origin' }
     for (const [name, value] of Object.entries({ ...NO_STORE, ...page })) headers.set(name, value)
-    const markup = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>board</title><style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#fafafa;color:#111}main{text-align:center;padding:16px;max-width:28rem}a{color:inherit;text-underline-offset:.16em}a.button,button{display:inline-block;font:inherit;padding:.6em 1.4em;border-radius:6px;border:0;background:#111;color:#fff;text-decoration:none;cursor:pointer}p.note{color:#666}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}a.button,button{background:#eee;color:#111}p.note{color:#999}}</style></head><body><main>${body}</main></body></html>`
+    const markup = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>board</title><style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#fafafa;color:#111}main{text-align:center;padding:16px;max-width:28rem}a{color:inherit;text-underline-offset:.16em}a.button,button{display:inline-block;font:inherit;padding:.6em 1.4em;border-radius:6px;border:0;background:#111;color:#fff;text-decoration:none;cursor:pointer}p.note{color:#666}.account-links{text-align:left;margin:24px 0}.account-links div{padding:10px 0;border-top:1px solid #8885}.account-links dt{font-weight:600}.account-links dd{margin:4px 0 0;overflow-wrap:anywhere}.account-error{border:1px solid;padding:12px;border-radius:6px;color:#a12622}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}a.button,button{background:#eee;color:#111}p.note{color:#999}.account-error{color:#ffaaa3}}</style></head><body><main>${body}</main></body></html>`
     return new Response(markup, { status, headers })
   }
 
@@ -364,6 +365,10 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
       if (response.ok) {
         const { principal } = await response.json() as { principal: string }
         googleStatus = options.googleChat.identities.googleLinked(principal) ? 'linked' : 'pending'
+        if (url.pathname === '/' && request.method === 'GET' && signedIn?.session.googleLinked === principal) {
+          delete signedIn.session.googleLinked
+          if (googleStatus === 'linked') googleStatus = 'linked-now'
+        }
       }
     }
     const link = googleStatus ? `<meta name="board-google-chat-link" content="${googleStatus}">` : ''
@@ -383,22 +388,45 @@ export function browser(options: BrowserOptions): (request: Request) => Promise<
     const action = (label = 'Continue with Google') => `<form method="post" action="${CHAT_LINK}"><button type="submit">${label}</button></form>`
     const back = '<p><a href="/settings">Back to settings</a></p>'
     const policy = PAGE_POLICY.replace("form-action 'self'", "form-action 'self' https://accounts.google.com")
-    const page = (status: number, content: string) => html(status, `<h1>Link your Google account</h1>${content}${back}`, new Headers(), policy)
+    const page = (status: number, content: string) => html(status, `<h1>Google account</h1>${content}${back}`, new Headers(), policy)
+    const error = (text: string) => `<p class="account-error" role="alert">${text}</p>`
+    const quarantine = 'Your Google link was quarantined after an account conflict. Ask a board administrator for help.'
     if (url.pathname === CHAT_CALLBACK) {
       const verified = await google.complete(url, signedIn.id, principal)
       if (!verified || signedIn.session.ended.signal.aborted || signedIn.session.endsAt <= Date.now()
-          || !identities.linkGoogle(principal, verified.subject, verified.email))
-        return page(400, `<p>Choose the Google account with the same verified email as your board account.</p>${action()}`)
-      return new Response(null, { status: 303, headers: { ...NO_STORE, location: CHAT_LINK } })
+          || !identities.linkGoogle(principal, verified.subject, verified.email)) {
+        const { status } = await identities.accountLinks(principal)
+        if (status === 'quarantined') return page(400, error(quarantine))
+        return page(400, error('Choose the Google account with the same verified email as your board account.') + action())
+      }
+      signedIn.session.googleLinked = principal
+      return new Response(null, { status: 303, headers: { ...NO_STORE, location: '/' } })
     }
     if (request.method === 'POST') {
       if (request.headers.get('origin') !== origin) return json(403, 'forbidden', "link Google from the board's own page")
       const target = google.start(signedIn.id, principal)
       return target ? new Response(null, { status: 303, headers: { ...NO_STORE, location: target.href } }) : page(429, '<p>Too many link requests. Try again in a few minutes.</p>')
     }
-    return identities.googleLinked(principal)
-      ? page(200, `<p>Google is linked to your board account.</p>${action('Refresh Google link')}`)
-      : page(200, `<p>Link your Google account to connect GitLab and Chat.</p>${action()}`)
+    const links = await identities.accountLinks(principal)
+    if (links.status === 'quarantined') return page(200, error(quarantine))
+    if (links.status === 'pending') return page(200, `<p>Link your Google account to connect GitLab and Chat.</p>${action()}`)
+    const expiry = new Date(links.expiresAt)
+    const date = expiry.toLocaleDateString('en', { dateStyle: 'long', timeZone: 'UTC' })
+    const googleAccount = `<div><dt>Google</dt><dd>${escapeHtml(links.email)}</dd></div>`
+    const expired = links.status === 'expired'
+    const proof = `<div><dt>${expired ? 'Google verification expired' : 'Renew Google link by'}</dt><dd><time datetime="${expiry.toISOString()}">${date}</time></dd></div>`
+    if (expired)
+      return page(200, `<p>Renew your Google link to reconnect GitLab and Chat.</p><dl class="account-links">${googleAccount}${proof}</dl>${action('Renew Google link')}`)
+
+    const actorsUrl = `${api}/actors?${new URLSearchParams({ id: links.chatId })}`
+    const actors = await options.serve(new Request(actorsUrl, { headers: { authorization: `Bearer ${token}` } }))
+    const observed = actors.ok && (await actors.json() as { actors: { id: string; platform?: string }[] }).actors
+      .some(({ id, platform }) => id === links.chatId && platform === 'gchat')
+    const gitlab = links.gitlab?.status === 'linked' ? `@${escapeHtml(links.gitlab.username)}` : links.gitlab?.status === 'quarantined'
+      ? error('Your GitLab link was quarantined after an account conflict. Ask a board administrator for help.')
+      : 'Not found in the GitLab directory yet'
+    const chat = observed ? 'Linked' : 'Appears after your first Chat message mentioning the app'
+    return page(200, `<dl class="account-links">${googleAccount}<div><dt>GitLab</dt><dd>${gitlab}</dd></div><div><dt>Google Chat</dt><dd>${chat}</dd></div>${proof}</dl>${action('Renew Google link')}`)
   }
 
   const signOutPage = () => html(200, `<h1>board</h1>${SIGN_OUT_FORM}`)

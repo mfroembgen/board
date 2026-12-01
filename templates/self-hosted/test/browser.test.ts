@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mock, test } from 'node:test'
 import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { createApp } from '../src/app.ts'
+import { createIdentityDb } from '../src/identity.ts'
 
 const ORIGIN = 'https://board.test'
 const URL_ = `${ORIGIN}/api/board`
@@ -23,7 +24,7 @@ const sign = (sub: string, lifetime: string, audience = URL_) =>
     .setExpirationTime(lifetime)
     .sign(privateKey)
 const DAY_MS = 24 * 60 * 60 * 1000
-const emails: Record<string, string> = { user_ada: 'ada@example.com', user_eve: 'eve@elsewhere.test' }
+const emails: Record<string, string> = { user_ada: 'ada@example.com', user_bo: 'bo@example.com', user_eve: 'eve@elsewhere.test' }
 
 function setup(options: { dir?: string; clientId?: string; url?: string; identity?: Parameters<typeof createApp>[0]['identity'] } = {}) {
   const url = options.url ?? URL_
@@ -503,7 +504,13 @@ test("a client the board can't save is kept in memory, and the browser never see
 })
 
 
-test('links Google Chat only for the board session and verified account that requested it', async () => {
+test('links Google Chat only for the board session and verified account that requested it', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-google-settings-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const directoryFile = join(dir, 'directory.json')
+  const gitlabApiUrl = 'https://gitlab.example.com/api/v4'
+  const proofAt = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: proofAt })
   let nonce = ''
   let email = 'other@example.com'
   let subject = '793'
@@ -511,7 +518,10 @@ test('links Google Chat only for the board session and verified account that req
   let exchanges = 0
   const audience = 'client.apps.googleusercontent.com'
   const { app, signIn, fromPage } = setup({
+    dir,
     identity: {
+      directoryFile,
+      gitlabApiUrl,
       googleLink: {
         clientId: audience, clientSecret: 'local-test-secret', key: jwks,
         fetch: async (input, init) => {
@@ -551,24 +561,79 @@ test('links Google Chat only for the board session and verified account that req
   const wrong = await callback()
   assert.equal((await fromPage(second, wrong)).status, 400)
   assert.equal(exchanges, 0)
-  assert.equal((await fromPage(session, wrong)).status, 400)
+  const mismatch = await fromPage(session, wrong)
+  assert.equal(mismatch.status, 400)
+  assert.match(await mismatch.text(), /role="alert">Choose the Google account with the same verified email/)
   email = 'ada@example.com'
   const ok = await callback()
-  assert.equal((await fromPage(session, ok)).status, 303)
-  assert.match(await (await fromPage(session, path)).text(), /Google is linked/)
+  const linked = await fromPage(session, ok)
+  assert.equal(linked.status, 303)
+  assert.equal(linked.headers.get('location'), '/')
+  assert.doesNotMatch(await (await fromPage(second, '/')).text(), /content="linked-now"/)
+  const confirmation = await fromPage(session, '/')
+  assert.match(confirmation.headers.get('content-security-policy') ?? '', /script-src 'self'/)
+  assert.match(await confirmation.text(), /board-google-chat-link" content="linked-now"/)
   assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="linked"/)
+  const pending = await (await fromPage(session, path)).text()
+  assert.match(pending, /Not found in the GitLab directory yet/)
+  assert.match(pending, /Appears after your first Chat message mentioning the app/)
+
+  await writeFile(directoryFile, JSON.stringify({
+    version: 2, source: gitlabApiUrl, generatedAt: new Date().toISOString(),
+    users: [
+      { id: 1, username: 'ada-lab', email, googleSubject: subject },
+      { id: 2, username: 'bo-lab', email: 'bo@example.com', googleSubject: '989' },
+    ],
+  }))
+  const settings = await (await fromPage(session, path)).text()
+  assert.match(settings, /<dt>Google<\/dt><dd>ada@example\.com<\/dd>/)
+  assert.match(settings, /<dt>GitLab<\/dt><dd>@ada-lab<\/dd>/)
+  assert.match(settings, /Renew Google link<\/button>/)
+  assert.ok(settings.includes(`<time datetime="${new Date(proofAt + 30 * DAY_MS).toISOString()}">`))
+  assert.doesNotMatch(settings, /bo-lab|bo@example\.com/)
+  const bo = await signIn('user_bo')
+  const otherSettings = await (await fromPage(bo, path + '?person=user_ada')).text()
+  assert.match(otherSettings, /Continue with Google/)
+  assert.doesNotMatch(otherSettings, /ada-lab|ada@example\.com/)
   assert.equal((await fromPage(session, ok)).status, 400)
   email = 'other@example.com'
   subject = '794'
   assert.equal((await fromPage(session, await callback())).status, 400)
-  assert.match(await (await fromPage(session, path)).text(), /Google is linked/)
+  assert.match(await (await fromPage(session, path)).text(), /@ada-lab/)
   email = 'ada@example.com'
   subject = '793'
   assert.equal((await fromPage(session, await callback())).status, 303)
   assert.equal(exchanges, 4)
   subject = '794'
-  assert.equal((await fromPage(session, await callback())).status, 400)
+  const conflict = await fromPage(session, await callback())
+  assert.equal(conflict.status, 400)
+  assert.match(await conflict.text(), /role="alert">Your Google link was quarantined/)
+  const quarantined = await (await fromPage(session, path)).text()
+  assert.match(quarantined, /role="alert">Your Google link was quarantined/)
+  assert.doesNotMatch(quarantined, /@ada-lab|ada@example\.com|Renew Google link/)
   assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="pending"/)
   subject = '793'
   assert.equal((await fromPage(session, await callback())).status, 400)
+})
+
+test('an expired Google account link shows the renewal date and asks for a fresh proof', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-google-expired-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const expiredAt = Date.now() - DAY_MS
+  const identities = createIdentityDb({ dir, domain: 'example.com', clock: () => expiredAt - 30 * DAY_MS })
+  await identities.authkit('authkit:user:user_ada', 'ada@example.com', 'ada')
+  assert.ok(identities.linkGoogle('authkit:user:user_ada', '793', 'ada@example.com'))
+  identities.close()
+  const { fromPage, signIn } = setup({
+    dir,
+    identity: { googleLink: { clientId: 'fixture-client', clientSecret: 'fixture-secret' } },
+  })
+  const ada = await signIn('user_ada')
+  const page = await fromPage(ada, '/settings/google-chat')
+  assert.equal(page.status, 200)
+  const settings = await page.text()
+  assert.match(settings, /Google verification expired/)
+  assert.ok(settings.includes(`<time datetime="${new Date(expiredAt).toISOString()}">`))
+  assert.match(settings, /ada@example\.com/)
+  assert.match(settings, /Renew Google link<\/button>/)
 })

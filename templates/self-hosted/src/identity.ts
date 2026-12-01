@@ -145,6 +145,11 @@ export function createIdentityDb(options: IdentityOptions) {
   `)
   const people = db.prepare("SELECT * FROM google_person WHERE email IS NOT NULL AND status = 'linked' AND oauth_proof_at >= ?")
   const linked = db.prepare("SELECT id, canonical, handle FROM gitlab_account_v2 WHERE status = 'linked' AND seen = ?")
+  const gitlabForPerson = db.prepare(`
+    SELECT handle, status FROM gitlab_account_v2
+    WHERE seen = ? AND subject = ? AND (status = 'quarantined' OR (status = 'linked' AND canonical = ?))
+    ORDER BY status LIMIT 1
+  `)
   const countBinding = db.prepare(`
     INSERT INTO binding_observations VALUES (?, ?)
     ON CONFLICT (status) DO UPDATE SET count = count + excluded.count
@@ -155,6 +160,10 @@ export function createIdentityDb(options: IdentityOptions) {
   const person = (id: string) => getPerson.get(id) as Person | undefined
   const currentProof = (person: Person | undefined, at: number) =>
     person?.status === 'linked' && person.oauth_proof_at !== null && person.oauth_proof_at >= at - GOOGLE_PROOF_MAX_AGE
+  const freshDirectory = (at: number) => {
+    const generated = directoryFile && source ? directoryAt.get(source)?.generated : undefined
+    return typeof generated === 'number' && at - generated <= DIRECTORY_MAX_AGE ? generated : null
+  }
   const count = (status: 'pending' | 'quarantined', changes: number | bigint) => {
     if (Number(changes) > 0) countBinding.run(status, changes)
   }
@@ -249,6 +258,23 @@ export function createIdentityDb(options: IdentityOptions) {
     googleLinked(id: string) {
       return currentProof(person(id), now())
     },
+    async accountLinks(id: string) {
+      await refresh()
+      const current = person(id)
+      if (current?.status === 'quarantined') return { status: 'quarantined' } as const
+      if (!current?.email || !current.subject || current.oauth_proof_at === null) return { status: 'pending' } as const
+      const at = now()
+      const proof = { email: current.email, expiresAt: current.oauth_proof_at + GOOGLE_PROOF_MAX_AGE }
+      if (!currentProof(current, at)) return { status: 'expired', ...proof } as const
+      const generated = freshDirectory(at)
+      const row = generated === null ? undefined : gitlabForPerson.get(generated, current.subject, id)
+      const gitlab = row?.status === 'quarantined' ? { status: 'quarantined' } as const
+        : typeof row?.handle === 'string' ? { status: 'linked', username: row.handle } as const : null
+      return {
+        status: 'linked', ...proof, gitlab,
+        chatId: `gchat:user:users/${current.subject}`,
+      } as const
+    },
     async snapshot(excluded?: ReadonlySet<string>) {
       if (typeof boardLocal.IdentitySnapshot !== 'function') throw new Error('Identity linking needs a Board package built from the same checkout')
       await refresh()
@@ -258,8 +284,8 @@ export function createIdentityDb(options: IdentityOptions) {
         if (!subject || excluded?.has(id)) continue
         entries.set(id, { actor: { id, handle, name: handle, avatar: null }, accounts: [{ id: `gchat:user:users/${subject}` }] })
       }
-      const generated = directoryFile && source ? directoryAt.get(source)?.generated : undefined
-      if (typeof generated === 'number' && at - generated <= DIRECTORY_MAX_AGE) {
+      const generated = freshDirectory(at)
+      if (generated !== null) {
         for (const { id, canonical, handle } of linked.all(generated) as GitLabAccount[])
           entries.get(canonical)?.accounts.push({ id: `gitlab:user:${id}`, handle })
       }

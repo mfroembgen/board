@@ -341,12 +341,16 @@ Create a confidential Google OAuth web client with redirect URI
 Outside the chart, use `GOOGLE_CHAT_LINK_CLIENT_ID` and
 `GOOGLE_CHAT_LINK_CLIENT_SECRET`. Signed-in users follow the link prompt or open
 **Settings → Google account**
-and select the Google account with their Board email. The link uses state,
+and select the Google account with their Board email. Board returns them to the
+inspector with a **Google account linked** confirmation. The settings page shows
+their Google email, GitLab and Google Chat status, and renewal date. If Board
+has yet to see their Chat account, they can mention the app in a synced space.
+The link uses state,
 nonce and PKCE. Board retains the verified subject and email and discards the
 Google tokens.
 
-Google proof expires after 30 days. The hosted inspector prompts users to prove
-the same subject again. Expired bindings use source attribution and filters.
+Google verification expires after 30 days. Use **Renew Google link** in settings
+to verify the same Google account again. Expired bindings use source attribution and filters.
 Selecting an unrelated Google account leaves the existing link in place. If
 Google verifies the same email with a different subject while the original
 proof is valid, Board quarantines the old binding.

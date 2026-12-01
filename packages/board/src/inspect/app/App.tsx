@@ -2,7 +2,7 @@ import { ListTodo, PanelLeftOpen, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { MessageView, SyncedView } from '../../api/routes.ts'
 import * as board from './board.ts'
-import { setEditing } from './chrome.ts'
+import { setEditing, toast } from './chrome.ts'
 import { Composer } from './composer.tsx'
 import { Feed, Toasts } from './feed.tsx'
 import { Messages, Pendings, type RowOptions } from './message.tsx'
@@ -180,6 +180,14 @@ export function App() {
 
   const known = useMemo(() => knownLabels(state), [state.messages])
   const viewer = useMemo(() => (state.me ? board.viewerOf(state.me) : null), [state.me])
+
+  useEffect(() => {
+    if (!viewer) return
+    const linked = document.querySelector('meta[name="board-google-chat-link"][content="linked-now"]')
+    if (!linked) return
+    linked.setAttribute('content', 'linked')
+    toast('Google account linked')
+  }, [viewer])
 
   if (naming) return <NameGate done={() => setNaming(false)} />
   if (failed) return <div className="boot error">error: {failed}</div>
