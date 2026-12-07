@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import {
   BoardError,
+  type ActorDirectoryEntry,
   type Attachment,
   type Board,
   type BoardEventView,
@@ -22,6 +23,8 @@ import {
 import { compileAccess } from '@vercel/board/access'
 import { toast } from './chrome.ts'
 import { listing } from './listing.ts'
+import { mentionChoices, type MentionQuery } from './mention-completion.ts'
+import { mentions } from './mentions.ts'
 import * as store from './store.ts'
 import { refusal, said } from './words.ts'
 
@@ -185,6 +188,8 @@ async function everyChannel(): Promise<ChannelView[]> {
 
 /** How many of the feed's newest events fill the activity view: the most one read of them answers. */
 const RECENT = 100
+let requestOrder = 0
+const beginRead = () => ++requestOrder
 
 /**
  * The page shows once it knows who you are and the channels. The feed's newest events across them fill the
@@ -193,6 +198,7 @@ const RECENT = 100
  */
 export async function boot() {
   // Settled either way: a refusal is what the view shows, not a failed boot.
+  const recentOrder = beginRead()
   const recent = team.poll({ all: true, last: RECENT }).then(
     (page) => ({ page }),
     (error: unknown) => ({ refused: refusal(error) }),
@@ -210,15 +216,16 @@ export async function boot() {
   const latest = await recent
   // Folded as live events are, oldest first, so an edit or a delete among them leaves its message as it is now.
   if ('page' in latest) {
-    listed.apply(latest.page.events)
+    listed.apply(latest.page.events, recentOrder)
     set((s) => ({ ...s, cursor: latest.page.cursor }))
   } else set((s) => ({ ...s, activityRefused: latest.refused }))
   // A burst of events is one render: they're folded in a frame at a time.
+  let streamOrder = beginRead()
   let queue: BoardEventView[] = []
   const flush = () => {
     const events = queue
     queue = []
-    listed.apply(events)
+    listed.apply(events, streamOrder)
     // A schedule's own state isn't in the feed, but its sends are: one that landed means the list moved.
     if (events.some((event) => event.message?.schedule !== undefined)) void loadSchedules()
   }
@@ -228,10 +235,19 @@ export async function boot() {
       for (const listener of live) listener(event)
       if (queue.push(event) === 1) requestAnimationFrame(flush)
     },
-    (feed) => set((s) => ({ ...s, live: feed === 'live' ? 'live' : 'reconnecting' })),
+    (feed) => {
+      if (feed === 'live' && state.live === 'reconnecting') {
+        if (queue.length) flush()
+        streamOrder = beginRead()
+      }
+      set((s) => ({ ...s, live: feed === 'live' ? 'live' : 'reconnecting' }))
+    },
   ).catch((error) => toast(`live updates stopped: ${said(error)}`))
   // Who's who, for the names of a task's owner and holder; and the open tasks, for their count.
-  void team.actors().then((actors) => set((s) => ({ ...s, actors: { ...Object.fromEntries(actors.map((actor) => [actor.id, actor])), ...s.actors } })), () => {})
+  void mentionActors().then((actors) => {
+    const listed = Object.fromEntries(actors.map((actor) => [actor.id, actor]))
+    set((s) => ({ ...s, actors: { ...listed, ...s.actors } }))
+  }, () => {})
   void loadSchemas()
   void loadSchedules()
   void loadTasks({ state: 'open', label: [] }).then((listed) => 'cursor' in listed && !listed.more && set((s) => ({ ...s, tasksCounted: true })))
@@ -240,6 +256,108 @@ export async function boot() {
 /** You as a person, whichever profile the page posts as. None on a handle its visitors share, which has no visitor to be. */
 let person: Me | null = null
 export const getPerson = () => person
+
+const ACTORS_TTL_MS = 30_000
+const ACTORS_BY_ID_MAX = 100
+let directory: { handle: typeof team; at: number; actors: Promise<ActorDirectoryEntry[]> } | undefined
+
+export function mentionActors(): Promise<ActorDirectoryEntry[]> {
+  const at = Date.now()
+  if (directory?.handle === team && at - directory.at < ACTORS_TTL_MS) return directory.actors
+  const handle = team
+  const actors = handle.actors()
+  directory = { handle, at, actors }
+  void actors.catch(() => {
+    if (directory?.actors === actors) directory = undefined
+  })
+  return actors
+}
+
+export async function refreshMentionChoice(asked: ActorDirectoryEntry, query: MentionQuery, participants: readonly string[]) {
+  const handle = team
+  const loaded = await mentionActors()
+  const actors = handle === team ? loaded : []
+  const choice = mentionChoices(actors, query.text, participants).find(({ id }) => id === asked.id)
+  const unchanged = choice && choice.canonicalId === asked.canonicalId && choice.handle === asked.handle
+    && choice.name === asked.name && choice.platform === asked.platform
+  return { actors, choice: unchanged ? choice : undefined }
+}
+
+type LabelRead = { at: number; evidence: number | undefined }
+let labels: { handle: typeof team; reads: Map<string, LabelRead>; pending: Set<string> } | undefined
+const visibleMentions = new Map<string, number>()
+let refreshVisibleMentions: ReturnType<typeof setInterval> | undefined
+
+function mentionIds(text: string): string[] {
+  if (!text.includes('@[')) return []
+  const ids = mentions(text).flatMap(({ mention }) =>
+    mention.kind === 'actor' && mention.actor.includes(':') && mention.actor.length <= 300 ? [mention.actor] : [])
+  return [...new Set(ids)]
+}
+
+function readMentionLabels(ids: Iterable<string>, evidence?: number) {
+  const handle = team
+  if (labels?.handle !== handle) labels = { handle, reads: new Map(), pending: new Set() }
+  const { reads, pending } = labels
+  const now = Date.now()
+  const scheduled = pending.size > 0
+  for (const id of ids) {
+    const previous = reads.get(id)
+    const expired = !previous || now - previous.at >= ACTORS_TTL_MS
+    const changed = evidence !== undefined && evidence !== previous?.evidence
+    if (!expired && !changed) continue
+    reads.set(id, { at: now, evidence })
+    pending.add(id)
+  }
+  if (scheduled || pending.size === 0) return
+  queueMicrotask(() => {
+    const requested = [...pending]
+    pending.clear()
+    for (let offset = 0; offset < requested.length; offset += ACTORS_BY_ID_MAX) {
+      const id = requested.slice(offset, offset + ACTORS_BY_ID_MAX)
+      const sent = id.map((id) => [id, reads.get(id)] as const)
+      void handle.actors({ id }).then((actors) => {
+        if (handle !== team) return
+        const current = sent.filter(([id, read]) => reads.get(id) === read)
+        if (!current.length) return
+        const found = new Map(actors.map((actor) => [actor.id, actor]))
+        set((s) => {
+          const updated = { ...s.actors }
+          for (const [id] of current) {
+            const actor = found.get(id)
+            if (actor) updated[id] = actor
+            else delete updated[id]
+          }
+          return { ...s, actors: updated }
+        })
+      }, () => {
+        for (const [id, read] of sent) if (reads.get(id) === read) reads.delete(id)
+      })
+    }
+  })
+}
+
+export function loadMentionLabels(text: string, evidence?: number) {
+  readMentionLabels(mentionIds(text), evidence)
+}
+
+export function watchMentionLabels(text: string) {
+  const ids = mentionIds(text)
+  if (ids.length === 0) return
+  for (const id of ids) visibleMentions.set(id, (visibleMentions.get(id) ?? 0) + 1)
+  refreshVisibleMentions ??= setInterval(() => readMentionLabels(visibleMentions.keys()), ACTORS_TTL_MS)
+  return () => {
+    for (const id of ids) {
+      const remaining = (visibleMentions.get(id) ?? 1) - 1
+      if (remaining > 0) visibleMentions.set(id, remaining)
+      else visibleMentions.delete(id)
+    }
+    if (!visibleMentions.size) {
+      clearInterval(refreshVisibleMentions)
+      refreshVisibleMentions = undefined
+    }
+  }
+}
 
 const live = new Set<(event: BoardEventView) => void>()
 
@@ -292,6 +410,8 @@ const listed = listing(
   { threads: (query) => team.threads(query), messages: (channel) => readChannel(channel) },
   () => state,
   set,
+  undefined,
+  beginRead,
 )
 
 export const loadChannel = (channel: string) => once(`channel:${channel}`, () => listed.load(channel))
@@ -307,8 +427,9 @@ export async function loadOlder(channel: string): Promise<boolean> {
 
 export const loadThread = (id: string) =>
   once(`thread:${id}`, async () => {
+    const observedAt = beginRead()
     const { message: root, replies } = await readThread(id)
-    set((s) => store.merge(s, [root, ...replies]))
+    set((s) => store.merge(s, [root, ...replies], observedAt))
   })
 
 export const loadInbox = (key: string): Promise<InboxEntry[]> => team.inbox(key, { limit: 100 })
@@ -330,6 +451,7 @@ export const loadFiltered = (channel: string | undefined, filter: store.Filter) 
   const kind = `${channel ? 'channel' : 'board'}:${filter.from ? 'from' : ''}:${filter.text ? 'text' : ''}:${filter.label.length > 0 ? 'label' : ''}`
   if (unsupported.has(kind)) return Promise.resolve()
   return once(`filtered:${channel ?? '*'}:${JSON.stringify(filter)}`, async () => {
+    const observedAt = beginRead()
     const page = await team
       .threads({
         ...(channel ? { channel } : {}),
@@ -342,7 +464,7 @@ export const loadFiltered = (channel: string | undefined, filter: store.Filter) 
         if ((error as { status?: unknown } | null)?.status === 501) unsupported.add(kind)
         throw error
       })
-    set((s) => store.merge(s, page.threads.flatMap((thread) => (thread.last ? [thread.message, thread.last] : [thread.message]))))
+    set((s) => store.merge(s, page.threads.flatMap((thread) => (thread.last ? [thread.message, thread.last] : [thread.message])), observedAt))
     await Promise.all(page.threads.filter((thread) => thread.replies > 1).slice(0, FILTERED_WHOLE).map((thread) => loadThread(thread.message.id)))
   })
 }
@@ -425,12 +547,13 @@ export async function send(
     // The same `id` never posts twice, so a retry is safe.
     const options = { ...content, id: key }
     // A thread that starts as a task is one write: its root, files and all, and what makes it a task.
+    const observedAt = beginRead()
     const sent = post.task
       ? (await team.tasks.create(post.channel, { ...options, needs: post.task.needs, for: post.task.for })).task
       : await write(post.re === null ? { channel: post.channel } : { re: post.re }, options)
     outgoing.delete(key)
     written.add(sent.id)
-    set((s) => store.sent(s, key, sent))
+    set((s) => store.sent(s, key, sent, observedAt))
   } catch (error) {
     set((s) => ({ ...s, pending: s.pending.map((p) => (p.key === key ? { ...p, error: refusal(error) } : p)) }))
   }
@@ -550,6 +673,7 @@ listeners.add(() => {
  */
 export async function loadTasks(filter: store.TaskFilter, after?: string): Promise<{ cursor: string; last: MessageView | undefined; more: boolean } | { refused: string; tooWide: boolean }> {
   try {
+    const observedAt = beginRead()
     const page = await listTasks({
         state: filter.state,
         ...(filter.channel ? { channel: filter.channel } : {}),
@@ -559,7 +683,7 @@ export async function loadTasks(filter: store.TaskFilter, after?: string): Promi
         ...(after ? { after } : {}),
       })
     const roots = page.tasks.map((task) => task.message)
-    set((s) => store.merge(s, roots))
+    set((s) => store.merge(s, roots, observedAt))
     return { cursor: page.cursor, last: roots.at(-1), more: roots.length === PAGE }
   } catch (error) {
     return { refused: refusal(error), tooWide: (error as { code?: unknown } | null)?.code === 'channel_tree_too_large' }
@@ -569,8 +693,9 @@ export async function loadTasks(filter: store.TaskFilter, after?: string): Promi
 /** A task write: the root it answers goes in the store, and a refusal is said in the page's words. */
 async function work(id: string, write: () => Promise<MessageView>): Promise<boolean> {
   try {
+    const observedAt = beginRead()
     const root = await write()
-    set((s) => store.merge(s, [root]))
+    set((s) => store.merge(s, [root], observedAt))
     return true
   } catch (error) {
     // The board never says who holds it now, only that this claim doesn't.
@@ -583,8 +708,9 @@ async function work(id: string, write: () => Promise<MessageView>): Promise<bool
 /** Claims a task for the board's default lease, and tells the store which claim this tab now holds. */
 export async function claimTask(id: string): Promise<boolean> {
   try {
+    const observedAt = beginRead()
     const root = await claim(id)
-    set((s) => store.claimed(s, root, { epoch: claims.get(id)!.epoch }))
+    set((s) => store.claimed(s, root, { epoch: claims.get(id)!.epoch }, observedAt))
     // The feed was ahead and the task has moved on: the store never held this claim, so its token goes here.
     if (!state.claims[id]) claims.delete(id)
     return true

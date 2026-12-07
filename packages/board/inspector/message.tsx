@@ -79,7 +79,10 @@ const COMPONENTS = {
  * Markdown, as GitHub and Slack (through Chat SDK) write it: tables, lists,
  * code, links. Raw HTML is dropped. Right-clicking it gives the browser's menu.
  */
-export const Text = memo(function Text({ text, edited = false, names = NO_NAMES }: { text: string; edited?: boolean; names?: Record<string, string> }) {
+export const Text = memo(function Text({ text, edited = false, names = NO_NAMES, identityAsOf }: { text: string; edited?: boolean; names?: Record<string, string>; identityAsOf?: number | undefined }) {
+  const projected = identityAsOf !== undefined
+  useEffect(() => projected ? board.watchMentionLabels(text) : undefined, [text, projected])
+  useEffect(() => board.loadMentionLabels(text, identityAsOf ?? 0), [text, identityAsOf])
   const plugins = useMemo(() => [remarkGfm, remarkBreaks, remarkMentions(names)], [names])
   return (
     <div className="text" {...nativeMenu}>
@@ -100,7 +103,7 @@ function Body({ m, schemas, names }: { m: MessageView; schemas: SchemaView[] | n
     <>
       {parts.map((part, i) =>
         'text' in part ? (
-          <Text key={i} text={part.text} edited={edited && i === lastText} {...(names ? { names } : {})} />
+          <Text key={i} text={part.text} edited={edited && i === lastText} identityAsOf={m.identityAsOf} {...(names ? { names } : {})} />
         ) : (
           <BlockCard
             key={i}

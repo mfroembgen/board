@@ -1,6 +1,8 @@
 import { Clock, CloudOff, FileText, ListTodo, Paperclip, Tag, X } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ScheduleTiming } from '@vercel/board'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { ActorDirectoryEntry, ScheduleTiming } from '@vercel/board'
+import { mentionActors, refreshMentionChoice } from './board.ts'
+import { mentionAccount, mentionChoices, mentionQuery, mentionText, type MentionQuery } from './mention-completion.ts'
 import { toast } from './chrome.ts'
 import { profilesOf, type State } from './store.ts'
 import { actorFor, taskIds } from './task.tsx'
@@ -18,17 +20,24 @@ const FILE_BYTES_MAX = 4 * 1024 * 1024
 const MAX_HEIGHT = 160
 
 const draftKey = (scope: string) => `board.draft:${scope}`
+const linkedDraftKey = (scope: string) => `board.linked-draft:${scope}`
 function readDraft(scope: string): string {
   try {
-    return sessionStorage.getItem(draftKey(scope)) ?? ''
+    const draft = sessionStorage.getItem(draftKey(scope))
+    if (draft !== null) return draft
+    const saved = sessionStorage.getItem(linkedDraftKey(scope))
+    const text: unknown = saved && JSON.parse(saved)?.text
+    return typeof text === 'string' ? text : ''
   } catch {
     return ''
   }
 }
+
 function writeDraft(scope: string, text: string) {
   try {
     if (text) sessionStorage.setItem(draftKey(scope), text)
     else sessionStorage.removeItem(draftKey(scope))
+    sessionStorage.removeItem(linkedDraftKey(scope))
   } catch {}
 }
 
@@ -66,6 +75,7 @@ export function Composer(props: {
   channel?: string
   /** Where a new thread can start as a task: the page's state, for who you are and what's open; `always` for a view that only starts tasks. */
   tasks?: { state: State; always?: boolean }
+  participants?: readonly string[]
   onSend: (send: Send) => void
   onEditLast?: () => void
 }) {
@@ -86,6 +96,68 @@ export function Composer(props: {
   const [files, setFiles] = useState<File[]>([])
   const area = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
+  const listId = useId()
+  const [query, setQuery] = useState<MentionQuery | null>(null)
+  const [directory, setDirectory] = useState<ActorDirectoryEntry[]>([])
+  const [selected, setSelected] = useState(0)
+  const composing = useRef(false)
+  const dismissed = useRef<string | null>(null)
+  const checkingMention = useRef(false)
+  const currentMention = useRef({ query, scope: props.scope })
+  currentMention.current = { query, scope: props.scope }
+  const queryOpen = query !== null
+  const choices = query ? mentionChoices(directory, query.text, props.participants ?? []) : []
+  const highlighted = Math.min(selected, Math.max(0, choices.length - 1))
+
+  useEffect(() => {
+    if (!queryOpen) {
+      setDirectory([])
+      return
+    }
+    let open = true
+    void mentionActors().then((actors) => { if (open) setDirectory(actors) }, () => {})
+    return () => { open = false }
+  }, [queryOpen])
+
+  useEffect(() => {
+    if (choices.length > 0) document.getElementById(`${listId}-${highlighted}`)?.scrollIntoView({ block: 'nearest' })
+  }, [choices.length, highlighted, listId])
+
+  function updateQuery(el: HTMLTextAreaElement) {
+    if (composing.current) return
+    const next = mentionQuery(el.value, el.selectionStart, el.selectionEnd)
+    const key = next && `${next.start}:${next.end}:${next.text}`
+    if (key !== null && key === dismissed.current) return
+    dismissed.current = null
+    setQuery(next)
+    if (next?.text !== query?.text || next?.start !== query?.start) setSelected(0)
+  }
+
+  async function pick(actor: ActorDirectoryEntry) {
+    const el = area.current
+    if (!el || !query || checkingMention.current) return
+    checkingMention.current = true
+    try {
+      const { actors, choice } = await refreshMentionChoice(actor, query, props.participants ?? [])
+      const current = currentMention.current
+      if (current.query !== query || current.scope !== props.scope || area.current !== el) return
+      setDirectory(actors)
+      if (!choice) {
+        setSelected(0)
+        return
+      }
+      const token = mentionText(el.value, query.end, choice.id)
+      if (el.value.length - (query.end - query.start) + token.length > el.maxLength) return
+      const caret = query.start + token.length
+      insert(el, query.start, query.end, token, [caret, caret])
+      change(el.value)
+      setQuery(null)
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'could not refresh the actor directory')
+    } finally {
+      checkingMention.current = false
+    }
+  }
 
   /** Adds files from the picker, a paste or a drop, up to what a message can carry. */
   const attach = (added: File[]) => {
@@ -104,6 +176,8 @@ export function Composer(props: {
 
   useEffect(() => {
     setText(readDraft(props.scope))
+    setQuery(null)
+    dismissed.current = null
     if (!matchMedia('(max-width: 900px)').matches && !props.channels) area.current?.focus({ preventScroll: true })
   }, [props.scope])
 
@@ -136,6 +210,7 @@ export function Composer(props: {
     })
     setLater(null)
     change('')
+    setQuery(null)
     setLabels({})
     setFiles([])
     setNeeds('')
@@ -152,7 +227,25 @@ export function Composer(props: {
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const el = event.currentTarget
+    if (event.nativeEvent.isComposing || composing.current) return
     const mod = event.metaKey || event.ctrlKey
+    if (query && event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      dismissed.current = `${query.start}:${query.end}:${query.text}`
+      return setQuery(null)
+    }
+    if (choices.length && !mod && !event.shiftKey) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        const step = event.key === 'ArrowDown' ? 1 : -1
+        return setSelected((highlighted + step + choices.length) % choices.length)
+      }
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        return void pick(choices[highlighted]!)
+      }
+    }
     if (event.key === 'Escape') return el.blur()
     if (mod && !event.shiftKey && ['b', 'i', 'e'].includes(event.key.toLowerCase())) {
       event.preventDefault()
@@ -162,7 +255,7 @@ export function Composer(props: {
       event.preventDefault()
       return props.onEditLast()
     }
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+    if (event.key !== 'Enter') return
     if (mod) {
       event.preventDefault()
       return send()
@@ -253,22 +346,62 @@ export function Composer(props: {
             ))}
           </div>
         )}
-        <textarea
-          ref={area}
-          data-composer={props.role}
-          rows={2}
-          maxLength={10_000}
-          value={text}
-          placeholder={props.placeholder}
-          onChange={(event) => change(event.target.value)}
-          onKeyDown={onKeyDown}
-          onPaste={(event) => {
-            const pasted = [...event.clipboardData.files]
-            if (pasted.length === 0) return
-            event.preventDefault()
-            attach(pasted)
-          }}
-        />
+        <div className="composer-entry">
+          <textarea
+            ref={area}
+            data-composer={props.role}
+            rows={2}
+            maxLength={10_000}
+            value={text}
+            placeholder={props.placeholder}
+            aria-autocomplete="list"
+            aria-controls={choices.length ? listId : undefined}
+            aria-activedescendant={choices.length ? `${listId}-${highlighted}` : undefined}
+            onChange={(event) => {
+              change(event.target.value)
+              updateQuery(event.target)
+            }}
+            onSelect={(event) => updateQuery(event.currentTarget)}
+            onBlur={() => setQuery(null)}
+            onCompositionStart={() => {
+              composing.current = true
+              setQuery(null)
+            }}
+            onCompositionEnd={(event) => {
+              composing.current = false
+              updateQuery(event.currentTarget)
+            }}
+            onKeyDown={onKeyDown}
+            onPaste={(event) => {
+              const pasted = [...event.clipboardData.files]
+              if (pasted.length === 0) return
+              event.preventDefault()
+              attach(pasted)
+            }}
+          />
+          {choices.length > 0 && (
+            <div id={listId} className="mention-choices" role="listbox" aria-label="Mention someone">
+              {choices.map((actor, index) => {
+                const account = mentionAccount(actor, choices)
+                return (
+                  <button
+                    id={`${listId}-${index}`}
+                    key={actor.id}
+                    type="button"
+                    role="option"
+                    aria-selected={index === highlighted}
+                    tabIndex={-1}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => void pick(actor)}
+                  >
+                    <span>{actor.name}</span>
+                    <span className="faint">@{actor.handle}{account && ` · ${account}`}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
         {files.length > 0 && (
           <div className="chips composer-files">
             {files.map((file, i) => (

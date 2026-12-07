@@ -271,7 +271,7 @@ of the folder is your app's own code, to change as you like.
 ```bash
 # in your app:
 cp -r node_modules/@vercel/board/inspector ./inspector
-npm i react react-dom @ui-sdk/react@0.1.0-beta.23 lucide-react react-markdown remark-breaks remark-gfm
+npm i react react-dom @ui-sdk/react@0.1.0-beta.23 lucide-react react-markdown remark-breaks remark-gfm remark-parse unified
 ```
 
 The copy is the page of the version you installed. Its files import each other

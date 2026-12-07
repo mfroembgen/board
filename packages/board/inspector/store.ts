@@ -54,7 +54,7 @@ export type State = {
   discovery: Discovery | null
   channels: Record<string, ChannelView>
   /** Messages as the board last showed them, by ID. Of two views of one, the higher `version` wins. */
-  messages: Record<string, MessageView>
+  messages: Record<string, ObservedMessage>
   ops: Record<string, { id: string; op: Op }[]>
   pending: Pending[]
   actors: Record<string, ActorView>
@@ -155,31 +155,43 @@ export function apply(message: MessageView, op: Op, me: string, now: string): Me
 }
 
 // #region guide inspector/merge.ts
-/**
- * Takes in views of messages, keeping the newer of each. A message's `version` grows with every
- * change to it, so of two views the higher is newer, whatever order they arrive in: a snapshot
- * that lands after the event that outdated it changes nothing.
- */
-export function newest(known: Record<string, MessageView>, views: MessageView[]): Record<string, MessageView> {
+type ObservedMessage = MessageView & { identityOrder?: number; identityModeSince?: number }
+
+export function newest(known: Record<string, ObservedMessage>, views: MessageView[], observedAt = 0): Record<string, ObservedMessage> {
   let next = known
   for (const view of views) {
-    if ((next[view.id]?.version ?? -1) > view.version) continue
+    const current = next[view.id]
+    let message: ObservedMessage = view
+    if (current) {
+      message = current.version > view.version ? current : view
+      const previous = current.identityOrder ?? 0
+      const changedMode = (view.identityAsOf === undefined) !== (current.identityAsOf === undefined)
+      const modeSince = current.identityModeSince ?? 0
+      const identityDelta = changedMode ? observedAt - previous : (view.identityAsOf ?? 0) - (current.identityAsOf ?? 0)
+      const attribution = observedAt < modeSince || identityDelta < 0 ? current : identityDelta > 0 || changedMode ? view : message
+      if (message !== attribution) message = { ...message, author: attribution.author, identityAsOf: attribution.identityAsOf }
+      const identityOrder = Math.max(previous, observedAt)
+      const identityModeSince = changedMode && attribution === view ? observedAt : modeSince
+      if (identityOrder !== (message.identityOrder ?? 0) || identityModeSince !== (message.identityModeSince ?? 0))
+        message = { ...message, identityOrder, identityModeSince }
+      if (message === current) continue
+    } else if (observedAt) message = { ...view, identityOrder: observedAt }
     if (next === known) next = { ...known }
-    next[view.id] = view
+    next[view.id] = message
   }
   return next
 }
 // #endregion
 
 /** Takes in message views, the newer of each, with what a newer view settles: your changes it confirms, and a claim it ends. */
-export function merge(state: State, views: MessageView[]): State {
-  const messages = newest(state.messages, views)
+export function merge(state: State, views: MessageView[], observedAt = 0): State {
+  const messages = newest(state.messages, views, observedAt)
   if (messages === state.messages) return state
   let ops = state.ops
   let claims = state.claims
-  for (const view of views) {
-    // An older view changed nothing.
-    if (messages[view.id] !== view) continue
+  for (const { id } of views) {
+    const view = messages[id]
+    if (!view || view === state.messages[id]) continue
     // A claim is over once the board shows the task released, settled, held, or claimed again.
     const claim = claims[view.id]
     if (claim && !(view.task?.state === 'claimed' && view.task.epoch === claim.epoch)) {
@@ -224,8 +236,8 @@ function activity(state: State, root: string, row: Row): Pick<MessageView, 'crea
  * Takes in a page of a channel's threads: one row per thread, the newer where a thread is listed already. The first
  * page read and every older one set where the next older page starts; the first page read again leaves it.
  */
-export function mergeThreads(state: State, channel: string, page: ThreadsPage, which: 'first' | 'older'): State {
-  const next = merge(state, page.threads.flatMap((t) => (t.last ? [t.message, t.last] : [t.message])))
+export function mergeThreads(state: State, channel: string, page: ThreadsPage, which: 'first' | 'older', observedAt = 0): State {
+  const next = merge(state, page.threads.flatMap((t) => (t.last ? [t.message, t.last] : [t.message])), observedAt)
   const listing = listingOf(next, channel)
   const rows = { ...listing?.rows }
   for (const { message, replies, last } of page.threads) {
@@ -274,8 +286,8 @@ function listed(state: State, message: MessageView): State {
  * channel at once, so it never leaves the page while the stream catches up. A reply's thread moves on
  * when the stream brings it, in order, so replies the stream hasn't brought yet still count.
  */
-export function sent(state: State, key: string, message: MessageView): State {
-  const next = merge({ ...state, pending: state.pending.filter((p) => p.key !== key) }, [message])
+export function sent(state: State, key: string, message: MessageView, observedAt = 0): State {
+  const next = merge({ ...state, pending: state.pending.filter((p) => p.key !== key) }, [message], observedAt)
   return message.re === null ? listed(next, message) : next
 }
 
@@ -288,8 +300,8 @@ export function unlistedReply(state: State, event: BoardEventView): string | nul
 }
 
 /** Folds one live event in: the message it concerns, channel counts, listed threads, and actor details. */
-export function applyEvent(state: State, event: BoardEventView): State {
-  let next = event.message ? merge(state, [event.message]) : state
+export function applyEvent(state: State, event: BoardEventView, observedAt = 0): State {
+  let next = event.message ? merge(state, [event.message], observedAt) : state
   if (event.type === 'message.posted' && event.message) {
     next = listed(next, event.message)
     // One to send later isn't on its way as a message: nothing that lands now stands for it.
@@ -325,7 +337,8 @@ export function applyEvent(state: State, event: BoardEventView): State {
   }
   if (event.type === 'actor.seen') {
     const { actor, kind, handle, name, avatar, via, platform } = event.payload
-    next = { ...next, actors: { ...next.actors, [actor]: { kind: kind === 'profile' ? 'agent' : kind, handle, name, avatar, ...(via ? { via } : {}), ...(platform ? { platform } : {}) } } }
+    const shown = event.actor ?? { kind: kind === 'profile' ? 'agent' : kind, handle, name, avatar, ...(via ? { via } : {}), ...(platform ? { platform } : {}) }
+    next = { ...next, actors: { ...next.actors, [actor]: shown } }
   }
   // The stream comes in order, so the last event's cursor is where to resume.
   return { ...next, cursor: event.cursor }
@@ -350,10 +363,10 @@ export function shown(state: State, id: string, now = new Date().toISOString()):
   let out = message
   for (const { op } of state.ops[id] ?? []) out = apply(out, op, state.me?.actor ?? '', now)
   const actor = state.actors[message.by.actor]
-  // Who it acts through, and its platform, stay as the board showed them when what it records now doesn't say.
-  const via = actor?.via ?? out.author?.via
-  const platform = actor?.platform ?? out.author?.platform
-  return actor ? { ...out, author: { ...actor, ...(via ? { via } : {}), ...(platform ? { platform } : {}) } } : out
+  if (!actor || out.author?.canonicalId || actor.canonicalId) return out
+  const via = actor.via ?? out.author?.via
+  const platform = actor.platform ?? out.author?.platform
+  return { ...out, author: { ...actor, ...(via ? { via } : {}), ...(platform ? { platform } : {}) } }
 }
 
 export type Thread = { root: MessageView; replies: MessageView[]; pending: Pending[] }
@@ -551,7 +564,8 @@ export function namesOf(state: State): Record<string, string> {
 export function mentionOf(event: BoardEventView, person: Pick<Me, 'actor' | 'handle'>): MessageView | null {
   const message = event.message
   if (event.type !== 'message.posted' || !message || message.deleted || message.by.actor === person.actor) return null
-  return mentionsMe(message.text, { id: person.actor, handle: person.handle }) ? message : null
+  const mentioned = event.mentionsViewer ?? mentionsMe(message.text, { id: person.actor, handle: person.handle })
+  return mentioned ? message : null
 }
 
 // --- tasks: a thread with a state ---------------------------------------------------------
@@ -585,8 +599,8 @@ export function profilesOf(state: State, principal: string): string[] {
 }
 
 /** Takes in a claim this tab made: the task as the claim left it, and what its writes carry. */
-export function claimed(state: State, view: MessageView, claim: Claim): State {
-  const next = merge({ ...state, claims: { ...state.claims, [view.id]: claim } }, [view])
+export function claimed(state: State, view: MessageView, claim: Claim, observedAt = 0): State {
+  const next = merge({ ...state, claims: { ...state.claims, [view.id]: claim } }, [view], observedAt)
   // The feed can be ahead of the claim's answer: a task that has moved on since isn't held.
   const now = next.messages[view.id]?.task
   return now?.state === 'claimed' && now.epoch === claim.epoch ? next : unclaimed(next, view.id)

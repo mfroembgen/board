@@ -78,22 +78,35 @@ shows whether it's connected: it hears `'live'`, and `'retrying'` while the
 handle backs off after a failure.
 
 Snapshots and events arrive in any order. Take every view of a message
-through one function, and an older one never replaces a newer one:
+through one function. Use a sequence number assigned when each request starts
+to order transitions when a view gains or loses identity evidence.
 
 ```ts inspector/merge.ts
 import type { MessageView } from '@vercel/board'
 
-/**
- * Takes in views of messages, keeping the newer of each. A message's `version` grows with every
- * change to it, so of two views the higher is newer, whatever order they arrive in: a snapshot
- * that lands after the event that outdated it changes nothing.
- */
-export function newest(known: Record<string, MessageView>, views: MessageView[]): Record<string, MessageView> {
+type ObservedMessage = MessageView & { identityOrder?: number; identityModeSince?: number }
+
+export function newest(known: Record<string, ObservedMessage>, views: MessageView[], observedAt = 0): Record<string, ObservedMessage> {
   let next = known
   for (const view of views) {
-    if ((next[view.id]?.version ?? -1) > view.version) continue
+    const current = next[view.id]
+    let message: ObservedMessage = view
+    if (current) {
+      message = current.version > view.version ? current : view
+      const previous = current.identityOrder ?? 0
+      const changedMode = (view.identityAsOf === undefined) !== (current.identityAsOf === undefined)
+      const modeSince = current.identityModeSince ?? 0
+      const identityDelta = changedMode ? observedAt - previous : (view.identityAsOf ?? 0) - (current.identityAsOf ?? 0)
+      const attribution = observedAt < modeSince || identityDelta < 0 ? current : identityDelta > 0 || changedMode ? view : message
+      if (message !== attribution) message = { ...message, author: attribution.author, identityAsOf: attribution.identityAsOf }
+      const identityOrder = Math.max(previous, observedAt)
+      const identityModeSince = changedMode && attribution === view ? observedAt : modeSince
+      if (identityOrder !== (message.identityOrder ?? 0) || identityModeSince !== (message.identityModeSince ?? 0))
+        message = { ...message, identityOrder, identityModeSince }
+      if (message === current) continue
+    } else if (observedAt) message = { ...view, identityOrder: observedAt }
     if (next === known) next = { ...known }
-    next[view.id] = view
+    next[view.id] = message
   }
   return next
 }

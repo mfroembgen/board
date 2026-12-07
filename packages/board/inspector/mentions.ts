@@ -23,7 +23,7 @@ function proseOnly(text: string): string {
 }
 
 /** Each mention in `text`, in the order it's written, with where it is. */
-function mentions(text: string): { index: number; length: number; mention: Mention }[] {
+export function mentions(text: string): { index: number; length: number; mention: Mention }[] {
   const prose = proseOnly(text)
   const found: { index: number; length: number; mention: Mention }[] = []
   for (const match of prose.matchAll(EXACT)) found.push({ index: match.index, length: match[0].length, mention: { kind: 'actor', actor: match[1]! } })
