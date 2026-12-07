@@ -2750,8 +2750,7 @@ one to every `deliver` in `fn`, and a subclass can override its provider's
 `render` method for the default. A renderer receives immutable copies of the board message (its text in the readable
 form for known bot messages) and actor,
 the default author label, the actual resolved destination, and
-`mentionOf(actor)`, which returns an actor's native mention there through linked
-accounts, or null. It returns the
+`mentionOf(actor)`, which returns an actor's native mention there, or null. It returns the
 message body as markdown; board still adds attachment notes.
 The board's stored message and verified author are unchanged. Mentions in the
 rendered body are resolved for the destination, after the custom renderer runs,

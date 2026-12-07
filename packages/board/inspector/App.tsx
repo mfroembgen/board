@@ -2,7 +2,7 @@ import { ListTodo, PanelLeftOpen, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Board, MessageView, SyncedView } from '@vercel/board'
 import * as board from './board.ts'
-import { setEditing } from './chrome.ts'
+import { setEditing, toast } from './chrome.ts'
 import { Composer } from './composer.tsx'
 import { Feed, Toasts } from './feed.tsx'
 import { Jump, useJump } from './jump.tsx'
@@ -194,6 +194,14 @@ export function App({ team, base = '', shared = false }: { team: Board; base?: s
   const known = useMemo(() => knownLabels(state), [state.messages])
   const viewer = useMemo(() => (state.me ? board.viewerOf(state.me) : null), [state.me])
 
+  useEffect(() => {
+    if (!viewer) return
+    const linked = document.querySelector('meta[name="board-google-chat-link"][content="linked-now"]')
+    if (!linked) return
+    linked.setAttribute('content', 'linked')
+    toast('Google account linked')
+  }, [viewer])
+
   if (naming) return <NameGate done={() => setNaming(false)} />
   if (failed) return <div className="boot error">error: {failed}</div>
   if (!state.me || !viewer) return <div className="boot">connecting…</div>
@@ -238,6 +246,11 @@ export function App({ team, base = '', shared = false }: { team: Board; base?: s
         </nav>
       )}
       <main className="main">
+        {document.querySelector('meta[name="board-google-chat-link"][content="pending"]') && (
+          <div className="google-link-prompt">
+            <a href="/settings/google-chat">Link your Google account to connect GitLab and Chat</a>
+          </div>
+        )}
         {current.view === 'activity' && <Activity state={state} options={options} known={known} lead={expand} filters={filters} />}
         {current.view === 'channel' && (
           <Channel key={current.channel} channel={current.channel} state={state} options={options} known={known} lead={expand} filters={filters} />

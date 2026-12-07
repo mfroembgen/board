@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose'
-import { createApp } from '../src/app.ts'
+import { createApp, type AppOptions } from '../src/app.ts'
 import type { SyncOptions } from '../src/sync.ts'
 
 export const URL_ = 'https://board.test/api/board'
@@ -16,18 +16,19 @@ export const ada = await new SignJWT({ sub: 'user_ada' })
   .setExpirationTime('1h')
   .sign(people.privateKey)
 
-export function board(sync: SyncOptions) {
+export function board(sync: SyncOptions, identity?: AppOptions['identity'], dir?: string, displayName?: string) {
   return createApp({
     url: URL_,
-    dir: { memory: true },
+    dir: dir ?? { memory: true },
     people: {
       issuer: AUTHKIT,
       domain: 'example.com',
       jwks: peopleJwks,
-      fetch: async () => Response.json({ sub: 'user_ada', email: 'ada@example.com', email_verified: true }),
+      fetch: async () => Response.json({ sub: 'user_ada', email: 'ada@example.com', email_verified: true, name: displayName }),
     },
     sync,
-  })
+    identity,
+  }).fetch
 }
 
 export type App = ReturnType<typeof board>

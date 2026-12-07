@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { beforeEach, mock, test, type TestContext } from 'node:test'
 import { board as createBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { drops } from '../src/drops.ts'
 import { gitlab } from '../src/gitlab.ts'
+import { createIdentityDb, resetGitLabDirectory } from '../src/identity.ts'
 import { syncFromEnv, type SyncOptions } from '../src/sync.ts'
 import { asAda, board, channel, eventually, inbox, read, recordLegacyLink, thread, until, URL_, type App } from './sync-board.ts'
 
@@ -354,12 +358,12 @@ test('a reply sent to GitLab runs no quick action, whichever line it puts one on
   const sent = await eventually(async () => bodies.find((body) => body.includes('thanks')))
   const markdown = (JSON.parse(sent) as { body: string }).body
   assert.doesNotMatch(markdown, /^\s*\//m)
-  assert.equal(markdown, '**ada**: /close\nthanks\n  \\/label ~bug\n\n\\/approve')
+  assert.equal(markdown, '**ada**:\n\\/close\nthanks\n  \\/label ~bug\n\n\\/approve')
 
   const reply = (await thread(app, root.id)).replies.find((message) => message.text.startsWith('/close'))!
   await asAda(app, 'POST', `/messages/${reply.id}/edit`, { text: 'thanks\n/merge' })
   const edited = await eventually(async () => bodies.find((body) => body.includes('merge')))
-  assert.equal((JSON.parse(edited) as { body: string }).body, '**ada**: thanks\n\\/merge')
+  assert.equal((JSON.parse(edited) as { body: string }).body, '**ada**:\nthanks\n\\/merge')
 })
 
 test('a new thread from GitLab is labelled for triage and announced', async () => {
@@ -833,3 +837,137 @@ test('a merge request whose target moved into an excluded group is dropped at on
   assert.equal((await inbox(app, 'gitlab')).length, 1)
   assert.ok(logged.includes('[board] gitlab dropped: excluded path acme/hiring'))
 })
+
+
+test('a GitLab note names the board author and links only an active GitLab account', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-provider-parity-'))
+  const directoryFile = join(dir, 'directory.json')
+  await writeFile(directoryFile, JSON.stringify({
+    version: 2, source: GITLAB_API, generatedAt: new Date().toISOString(),
+    users: [{ id: 5, username: 'ada-gitlab', email: 'ada@example.com', googleSubject: '8' }],
+  }))
+  const identities = createIdentityDb({ dir, directoryFile, gitlabApiUrl: GITLAB_API, domain: 'example.com' })
+  await identities.authkit('authkit:user:user_ada', 'ada@example.com', 'ada')
+  assert.equal(identities.linkGoogle('authkit:user:user_ada', '8', 'ada@example.com'), true)
+  identities.close()
+  async function evidence(enabled: boolean, displayName?: string) {
+    const sync = { gitlab: gitlabSync() }
+    const app = enabled ? board(sync, { directoryFile }, dir, displayName) : board(sync, undefined, undefined, displayName)
+    const incoming = 'Please ask @ada about this'
+    assert.equal((await gitlabHook(app, 'Note Hook', note(1001, 'd1', incoming))).status, 200)
+    const root = await mergeRequestRoot(app)
+    await until(app, root.id, (view) => view.replies.some((reply) => reply.text.includes('Please ask')))
+    const { events } = await read<{ events: { type: string; message?: { text: string }; mentionsViewer?: boolean }[] }>(app, '/events?after=0')
+    const imported = events.find((event) => event.type === 'message.posted' && event.message?.text === incoming)
+    assert.ok(imported)
+    assert.equal(imported.mentionsViewer, enabled ? false : undefined)
+    const at = bodies.length
+    assert.equal((await asAda(app, 'POST', '/messages', { re: root.id, text: 'Confirmed: @[gitlab:user:5] and @nobody' })).status, 201)
+    const sent = await eventually(async () => bodies.slice(at).find((body) => body.includes('Confirmed')))
+    return { imported: imported.message?.text, outbound: (JSON.parse(sent) as { body: string }).body }
+  }
+  try {
+    const imported = 'Please ask @ada about this'
+    const text = 'Confirmed: Ada and @nobody'
+    const name = 'Ada *Example* @someone'
+    const escaped = 'Ada \\*Example\\* \\@someone'
+    assert.deepEqual(await evidence(true, name), {
+      imported,
+      outbound: `**${escaped}** ([@ada-gitlab](https://gitlab.test/ada-gitlab), via board):\n${text}`,
+    })
+    assert.deepEqual(await evidence(false, name), { imported, outbound: `**${escaped}**:\n${text}` })
+    assert.deepEqual(await evidence(false), { imported, outbound: `**ada**:\n${text}` })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('a reassigned GitLab username stops notifying the former owner before they post again', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-gitlab-rename-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const directoryFile = join(dir, 'directory.json')
+  const former = { id: 5, username: 'former-ada', email: 'ada@example.com', googleSubject: '8' }
+  const publish = async (changed: boolean) => {
+    const users = changed
+      ? [{ ...former, username: 'current-ada' }, { id: 6, username: former.username, email: 'bo@example.com', googleSubject: null }]
+      : [former]
+    const staged = directoryFile + '.next'
+    const generatedAt = new Date(Date.now() + Number(changed) * 1000).toISOString()
+    await writeFile(staged, JSON.stringify({ version: 2, source: GITLAB_API, generatedAt, users }))
+    await rename(staged, directoryFile)
+  }
+  await publish(false)
+  const db = createIdentityDb({ dir, directoryFile, gitlabApiUrl: GITLAB_API, domain: 'example.com' })
+  try {
+    await db.authkit('authkit:user:user_ada', former.email, 'ada')
+    assert.equal(db.linkGoogle('authkit:user:user_ada', '8', former.email), true)
+  } finally {
+    db.close()
+  }
+  const app = board({ gitlab: gitlabSync() }, { directoryFile }, dir)
+  const original = note(1001, 'd1', 'A first comment')
+  original.user.username = former.username
+  assert.equal((await gitlabHook(app, 'Note Hook', original)).status, 200)
+  const root = await mergeRequestRoot(app)
+  await until(app, root.id, (view) => view.replies.some((reply) => reply.text === 'A first comment'))
+  await publish(true)
+  const handles = [former.username, 'current-ada']
+  for (const [index, handle] of handles.entries()) {
+    const comment = note(1002 + index, 'd1', `Ask @${handle}`)
+    comment.user = { ...comment.user, id: 6, username: former.username, name: 'Bo' }
+    comment.object_attributes.author_id = 6
+    assert.equal((await gitlabHook(app, 'Note Hook', comment)).status, 200)
+  }
+  const notification = await eventually(async () => {
+    const { events } = await read<{ events: { type: string; message?: { text: string }; mentionsViewer?: boolean }[] }>(app, '/events?after=0')
+    const pings = events.filter((event) => event.type === 'message.posted' && event.message?.text.startsWith('Ask '))
+    return pings.length === 2 ? new Map(pings.map((event) => [event.message!.text, event.mentionsViewer])) : undefined
+  })
+  assert.deepEqual(notification, new Map([[`Ask @${former.username}`, false], ['Ask @current-ada', true]]))
+})
+
+
+for (const history of ['first sync tracked with directory off', 'existing unpinned log']) {
+  test(`requires GitLab provenance for ${history}`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'board-gitlab-provenance-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const sync = { gitlab: gitlabSync() }
+    const original = board(sync, undefined, dir)
+    assert.equal((await gitlabHook(original, 'Note Hook', note(1001, 'd1', 'historical note'))).status, 200)
+    const historical = await eventually(async () => {
+      const messages = await channel(original, PROJECT_CHANNEL)
+      return messages.find(({ text }) => text === 'historical note')
+    })
+    const other = 'https://another.example.com/api/v4'
+    const tracked = history === 'first sync tracked with directory off'
+    if (tracked) board({ gitlab: { ...gitlabSync()!, apiUrl: other } }, undefined, dir)
+    else await rm(join(dir, 'identity.db'), { force: true })
+
+    const source = tracked ? other : GITLAB_API
+    const directoryFile = join(dir, 'directory.json')
+    const publish = (source: string) => writeFile(directoryFile, JSON.stringify({
+      version: 2, source, generatedAt: new Date().toISOString(),
+      users: [{ id: 5, username: 'ada', email: 'ada@example.com', googleSubject: '8' }],
+    }))
+    await publish(source)
+    const enabled = board({ gitlab: { ...gitlabSync()!, apiUrl: source } }, { directoryFile }, dir)
+    const proof = createIdentityDb({ dir, domain: 'example.com' })
+    try {
+      await proof.authkit('authkit:user:user_ada', 'ada@example.com', 'ada')
+      assert.equal(proof.linkGoogle('authkit:user:user_ada', '8', 'ada@example.com'), true)
+    } finally {
+      proof.close()
+    }
+    const author = async (app: App) => {
+      type Authored = { id: string; author: { canonicalId?: string } }
+      const { message, replies } = await read<{ message: Authored; replies: Authored[] }>(app, `/messages/${historical.id}`)
+      return [message, ...replies].find(({ id }) => id === historical.id)!.author
+    }
+    assert.equal((await author(enabled)).canonicalId, undefined)
+    if (tracked) assert.throws(() => resetGitLabDirectory(dir, other), /No disabled GitLab directory/)
+    await publish(GITLAB_API)
+    resetGitLabDirectory(dir, GITLAB_API)
+    assert.equal((await author(board(sync, { directoryFile }, dir))).canonicalId, 'authkit:user:user_ada')
+  })
+}

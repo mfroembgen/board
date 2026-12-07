@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mock, test } from 'node:test'
 import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { createApp } from '../src/app.ts'
+import { createIdentityDb } from '../src/identity.ts'
 
 const ORIGIN = 'https://board.test'
 const URL_ = `${ORIGIN}/api/board`
 const AUTHKIT = 'https://tenant.authkit.test'
 const CLIENT = 'client_1'
+const GOOGLE_SETTINGS = '/settings/google-chat'
+const GOOGLE_AUTHORIZE = 'https://accounts.google.com/o/oauth2/v2/auth'
 
 const { publicKey, privateKey } = await generateKeyPair('RS256')
 const jwks = createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: 'k', alg: 'RS256' }] })
@@ -23,9 +26,9 @@ const sign = (sub: string, lifetime: string, audience = URL_) =>
     .setExpirationTime(lifetime)
     .sign(privateKey)
 const DAY_MS = 24 * 60 * 60 * 1000
-const emails: Record<string, string> = { user_ada: 'ada@example.com', user_eve: 'eve@elsewhere.test' }
+const emails: Record<string, string> = { user_ada: 'ada@example.com', user_bo: 'bo@example.com', user_eve: 'eve@elsewhere.test' }
 
-function setup(options: { dir?: string; clientId?: string; url?: string } = {}) {
+function setup(options: { dir?: string; clientId?: string; url?: string; identity?: Parameters<typeof createApp>[0]['identity'] } = {}) {
   const url = options.url ?? URL_
   const clients = new Set<string>(options.clientId ? [options.clientId] : [])
   const deleted = new Set<string>()
@@ -62,11 +65,12 @@ function setup(options: { dir?: string; clientId?: string; url?: string } = {}) 
       return Response.json({ error: 'invalid_grant' }, { status: 400 })
     return Response.json({ access_token: await sign(issued.sub, issued.lifetime, url), refresh_token: `refresh:${issued.sub}` })
   }
-  const app = createApp({
+  const { fetch: app } = createApp({
     url,
     dir: options.dir ?? { memory: true },
     people: { issuer: AUTHKIT, domain: 'example.com', jwks, fetch: authkit },
     ...(options.clientId ? { browser: { clientId: options.clientId } } : {}),
+    identity: options.identity,
   })
 
   async function start(to = '/') {
@@ -116,7 +120,7 @@ test('signing in starts at AuthKit with PKCE, for the board as the resource, in 
   assert.equal(params.client_id, CLIENT)
   assert.equal(params.redirect_uri, `${ORIGIN}/sign-in/callback`)
   assert.equal(params.resource, URL_)
-  assert.equal(params.scope, 'openid email offline_access')
+  assert.equal(params.scope, 'openid profile email offline_access')
   assert.equal(params.response_type, 'code')
   assert.equal(params.code_challenge_method, 'S256')
   assert.match(params.code_challenge ?? '', /^[\w-]{43}$/)
@@ -499,4 +503,235 @@ test("a client the board can't save is kept in memory, and the browser never see
   assert.equal(failed.status, 502)
   const page = await failed.text()
   assert.ok(!page.includes(dir) && !page.includes('refused for'), page)
+})
+
+
+function googleBoard(dir: string, directory: { directoryFile?: string; gitlabApiUrl?: string } = {}) {
+  let nonce = ''
+  let email = 'ada@example.com'
+  let subject = '793'
+  let challenge = ''
+  let exchanges = 0
+  const audience = 'client.apps.googleusercontent.com'
+  const board = setup({
+    dir,
+    identity: {
+      ...directory,
+      googleLink: {
+        clientId: audience, clientSecret: 'local-test-secret', key: jwks,
+        fetch: async (input, init) => {
+          assert.equal(String(input), 'https://oauth2.googleapis.com/token')
+          exchanges++
+          const form = new URLSearchParams(String(init?.body))
+          assert.equal(createHash('sha256').update(form.get('code_verifier')!).digest('base64url'), challenge)
+          assert.equal(form.get('redirect_uri'), `${ORIGIN}${GOOGLE_SETTINGS}/callback`)
+          const token = await new SignJWT({ email, email_verified: true, hd: 'example.com', nonce })
+            .setProtectedHeader({ alg: 'RS256', kid: 'k' }).setIssuer('https://accounts.google.com')
+            .setAudience(audience)
+            .setSubject(subject)
+            .setExpirationTime('5m')
+            .sign(privateKey)
+          return Response.json({ id_token: token })
+        },
+      },
+    },
+  })
+
+  function googleCallback(authorize: URL, result: Record<string, string> = { code: 'fixture-code' }) {
+    nonce = authorize.searchParams.get('nonce')!
+    challenge = authorize.searchParams.get('code_challenge')!
+    const params = new URLSearchParams({ state: authorize.searchParams.get('state')!, ...result })
+    return `${GOOGLE_SETTINGS}/callback?${params}`
+  }
+
+  async function silentSignIn(to: string) {
+    const signedIn = await board.callback('user_ada', { to })
+    assert.equal(signedIn.status, 303)
+    const authorize = new URL(signedIn.headers.get('location')!)
+    assert.equal(authorize.origin + authorize.pathname, GOOGLE_AUTHORIZE)
+    assert.equal(authorize.searchParams.get('prompt'), 'none')
+    assert.equal(authorize.searchParams.get('login_hint'), 'ada@example.com')
+    const session = board.session(signedIn)
+    assert.ok(session)
+    return { authorize, cookie: session.split(';')[0]! }
+  }
+
+  return {
+    ...board, googleCallback, silentSignIn,
+    exchanges: () => exchanges,
+    googleAccount(nextEmail: string, nextSubject: string) {
+      email = nextEmail
+      subject = nextSubject
+    },
+  }
+}
+
+test('links Google Chat only for the board session and verified account that requested it', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-google-settings-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const directoryFile = join(dir, 'directory.json')
+  const gitlabApiUrl = 'https://gitlab.example.com/api/v4'
+  const proofAt = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: proofAt })
+  const { app, signIn, fromPage, googleCallback, googleAccount, exchanges } = googleBoard(dir, { directoryFile, gitlabApiUrl })
+  const path = GOOGLE_SETTINGS
+  const unauthenticated = await app(new Request(ORIGIN + path))
+  assert.equal(unauthenticated.status, 401)
+  const session = await signIn('user_ada')
+  const second = await signIn('user_ada')
+  assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="pending"/)
+  assert.match(await (await fromPage(session, path)).text(), /Continue with Google/)
+  assert.equal((await fromPage(session, path, { method: 'POST', headers: { origin: 'https://elsewhere.test' } })).status, 403)
+  const callback = async () => {
+    const begin = await fromPage(session, path, { method: 'POST' })
+    assert.equal(begin.status, 303)
+    const google = new URL(begin.headers.get('location')!)
+    assert.equal(google.searchParams.get('prompt'), 'select_account')
+    return googleCallback(google)
+  }
+  googleAccount('other@example.com', '793')
+  const wrong = await callback()
+  assert.equal((await fromPage(second, wrong)).status, 400)
+  assert.equal(exchanges(), 0)
+  const mismatch = await fromPage(session, wrong)
+  assert.equal(mismatch.status, 400)
+  assert.match(await mismatch.text(), /role="alert">Choose the Google account with the same verified email/)
+  googleAccount('ada@example.com', '793')
+  const ok = await callback()
+  const linked = await fromPage(session, ok)
+  assert.equal(linked.status, 303)
+  assert.equal(linked.headers.get('location'), '/')
+  assert.doesNotMatch(await (await fromPage(second, '/')).text(), /content="linked-now"/)
+  const confirmation = await fromPage(session, '/')
+  assert.match(confirmation.headers.get('content-security-policy') ?? '', /script-src 'self'/)
+  assert.match(await confirmation.text(), /board-google-chat-link" content="linked-now"/)
+  assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="linked"/)
+  const pending = await (await fromPage(session, path)).text()
+  assert.match(pending, /Not found in the GitLab directory yet/)
+  assert.match(pending, /Appears after your first Chat message mentioning the app/)
+
+  await writeFile(directoryFile, JSON.stringify({
+    version: 2, source: gitlabApiUrl, generatedAt: new Date().toISOString(),
+    users: [
+      { id: 1, username: 'ada-lab', email: 'ada@example.com', googleSubject: '793' },
+      { id: 2, username: 'bo-lab', email: 'bo@example.com', googleSubject: '989' },
+    ],
+  }))
+  const settings = await (await fromPage(session, path)).text()
+  assert.match(settings, /<dt>Google<\/dt><dd>ada@example\.com<\/dd>/)
+  assert.match(settings, /<dt>GitLab<\/dt><dd>@ada-lab<\/dd>/)
+  assert.match(settings, /Renew Google link<\/button>/)
+  assert.ok(settings.includes(`<time datetime="${new Date(proofAt + 30 * DAY_MS).toISOString()}">`))
+  assert.doesNotMatch(settings, /bo-lab|bo@example\.com/)
+  const bo = await signIn('user_bo')
+  const otherSettings = await (await fromPage(bo, path + '?person=user_ada')).text()
+  assert.match(otherSettings, /Continue with Google/)
+  assert.doesNotMatch(otherSettings, /ada-lab|ada@example\.com/)
+  assert.equal((await fromPage(session, ok)).status, 400)
+  googleAccount('other@example.com', '794')
+  assert.equal((await fromPage(session, await callback())).status, 400)
+  assert.match(await (await fromPage(session, path)).text(), /@ada-lab/)
+  googleAccount('ada@example.com', '793')
+  assert.equal((await fromPage(session, await callback())).status, 303)
+  assert.equal(exchanges(), 4)
+  googleAccount('ada@example.com', '794')
+  const conflict = await fromPage(session, await callback())
+  assert.equal(conflict.status, 400)
+  assert.match(await conflict.text(), /role="alert">Your Google link was quarantined/)
+  const quarantined = await (await fromPage(session, path)).text()
+  assert.match(quarantined, /role="alert">Your Google link was quarantined/)
+  assert.doesNotMatch(quarantined, /@ada-lab|ada@example\.com|Renew Google link/)
+  assert.match(await (await fromPage(session, '/')).text(), /board-google-chat-link" content="pending"/)
+  googleAccount('ada@example.com', '793')
+  assert.equal((await fromPage(session, await callback())).status, 400)
+})
+
+test('browser sign-in links Google silently and returns to the original board page', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-google-silent-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { silentSignIn, googleCallback, fromPage, exchanges } = googleBoard(dir)
+  const to = '/tasks?state=ready'
+  const { authorize, cookie } = await silentSignIn(to)
+  const completed = await fromPage(cookie, googleCallback(authorize, { code: 'fixture-code', to: 'https://elsewhere.test' }))
+  assert.equal(completed.status, 303)
+  assert.equal(completed.headers.get('location'), ORIGIN + to)
+  assert.equal(exchanges(), 1)
+  assert.match(await (await fromPage(cookie, to)).text(), /board-google-chat-link" content="linked"/)
+  assert.match(await (await fromPage(cookie, GOOGLE_SETTINGS)).text(), /<dd>ada@example\.com<\/dd>/)
+})
+
+for (const error of ['login_required', 'consent_required', 'interaction_required', 'account_selection_required']) {
+  test(`silent Google ${error} returns to the board and leaves manual linking available`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'board-google-fallback-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const { silentSignIn, googleCallback, fromPage, exchanges } = googleBoard(dir)
+    const to = '/?thread=812'
+    const { authorize, cookie } = await silentSignIn(to)
+    const callback = googleCallback(authorize, { error })
+    const declined = await fromPage(cookie, callback)
+    assert.equal(declined.status, 303)
+    assert.equal(declined.headers.get('location'), ORIGIN + to)
+    const page = await fromPage(cookie, to)
+    assert.equal(page.status, 200)
+    assert.match(await page.text(), /board-google-chat-link" content="pending"/)
+    assert.equal((await fromPage(cookie, callback)).status, 400)
+    assert.match(await (await fromPage(cookie, GOOGLE_SETTINGS)).text(), /Continue with Google/)
+    assert.equal(exchanges(), 0)
+  })
+}
+
+test('browser sign-in skips a current Google proof and renews it when seven days remain', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-google-renewal-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const now = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const { callback, silentSignIn, googleCallback, fromPage } = googleBoard(dir)
+  const first = await silentSignIn('/')
+  assert.equal((await fromPage(first.cookie, googleCallback(first.authorize))).status, 303)
+  const to = '/settings'
+  t.mock.timers.setTime(now + 22 * DAY_MS)
+  assert.equal((await callback('user_ada', { to })).headers.get('location'), ORIGIN + to)
+  t.mock.timers.setTime(now + 23 * DAY_MS)
+  const renewal = await silentSignIn(to)
+  assert.equal((await fromPage(renewal.cookie, googleCallback(renewal.authorize))).headers.get('location'), ORIGIN + to)
+  const settings = await (await fromPage(renewal.cookie, GOOGLE_SETTINGS)).text()
+  assert.ok(settings.includes(`<time datetime="${new Date(now + 53 * DAY_MS).toISOString()}">`))
+})
+
+test('silent renewal with a different email for the same Google subject quarantines the link', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-google-email-conflict-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const now = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const { callback, silentSignIn, googleCallback, googleAccount, fromPage } = googleBoard(dir)
+  const first = await silentSignIn('/')
+  assert.equal((await fromPage(first.cookie, googleCallback(first.authorize))).status, 303)
+  t.mock.timers.setTime(now + 24 * DAY_MS)
+  googleAccount('other@example.com', '793')
+  const renewal = await silentSignIn('/')
+  assert.equal((await fromPage(renewal.cookie, googleCallback(renewal.authorize))).headers.get('location'), ORIGIN + '/')
+  assert.match(await (await fromPage(renewal.cookie, GOOGLE_SETTINGS)).text(), /Your Google link was quarantined/)
+  assert.equal((await callback('user_ada')).headers.get('location'), ORIGIN + '/')
+})
+
+test('an expired Google account link shows the renewal date and asks for a fresh proof', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'board-google-expired-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const expiredAt = Date.now() - DAY_MS
+  const identities = createIdentityDb({ dir, domain: 'example.com', clock: () => expiredAt - 30 * DAY_MS })
+  await identities.authkit('authkit:user:user_ada', 'ada@example.com', 'ada')
+  assert.ok(identities.linkGoogle('authkit:user:user_ada', '793', 'ada@example.com'))
+  identities.close()
+  const { fromPage, signIn } = setup({
+    dir,
+    identity: { googleLink: { clientId: 'fixture-client', clientSecret: 'fixture-secret' } },
+  })
+  const ada = await signIn('user_ada')
+  const page = await fromPage(ada, '/settings/google-chat')
+  assert.equal(page.status, 200)
+  const settings = await page.text()
+  assert.match(settings, /Google verification expired/)
+  assert.ok(settings.includes(`<time datetime="${new Date(expiredAt).toISOString()}">`))
+  assert.match(settings, /ada@example\.com/)
+  assert.match(settings, /Renew Google link<\/button>/)
 })

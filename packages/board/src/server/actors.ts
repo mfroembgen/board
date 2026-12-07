@@ -69,7 +69,7 @@ export function resolveActor(principal: Principal, claims: Claims): ResolvedActo
     id,
     kind: profile === null ? principal.kind : 'agent',
     handle: profile === null ? principal.handle : `${principal.handle}/${profile}`,
-    name: claims.profile ?? (via.environment !== null && via.environment !== 'production' ? `${via.name} (${via.environment})` : principal.handle),
+    name: claims.profile ?? principal.name ?? (via.environment !== null && via.environment !== 'production' ? `${via.name} (${via.environment})` : principal.handle),
     avatar: claims.avatar,
     ...(profile === null ? {} : { via }),
   }

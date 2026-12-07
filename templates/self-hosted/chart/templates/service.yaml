@@ -10,3 +10,8 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+    {{- if .Values.identity.metrics.enabled }}
+    - name: id-metrics
+      port: 9090
+      targetPort: id-metrics
+    {{- end }}

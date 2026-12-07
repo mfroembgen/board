@@ -35,6 +35,21 @@ sync:
     spaces: {}
   triageChannel: ""
 
+directory:
+  gitlab:
+    enabled: false
+    schedule: "*/15 * * * *"
+    tokenSecretName: ""
+    allowedDomains: []
+
+identity:
+  metrics:
+    enabled: false
+    tokenSecretName: ""
+  googleChat:
+    clientId: ""
+    clientSecretName: ""
+
 webhookIngress:
   enabled: false
   className: ""
