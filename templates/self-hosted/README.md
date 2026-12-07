@@ -10,6 +10,7 @@ their OIDC issuer. It needs no Vercel project.
 | --- | --- |
 | `src/app.ts` | `board()` on `local()`, with `url` set and both verifiers |
 | `src/people.ts` | AuthKit access tokens minted for the board's URL as their resource, then the person's verified email from userinfo |
+| `src/sync.ts` | GitLab and Google Chat sync, each on when its secrets are set, and the triage watcher |
 | `bin/board-token.ts` | Signs a person in through the browser (PKCE, dynamic client registration) and prints a token for `vb` |
 | `chart/` | A Helm chart: one replica, `Recreate`, a kept volume |
 
@@ -88,6 +89,140 @@ error for the operator, and AuthKit's own page shows one at authorize. Then
 fix `AUTHKIT_CLIENT_ID`, or, for a registered client, delete
 `BOARD_DIR/authkit-client.json` and restart the board so it registers a new
 one.
+
+## Sync GitLab and Google Chat
+
+Each entry runs when its secret variables are set, and stays off otherwise.
+Some but not all of an entry's variables fail the start, so a typo shows at
+once. Each platform's webhook is `https://<host>/api/board/webhooks/<entry>`.
+The board checks every request before it stores anything, and stores each event
+without the platform's payload, so pipeline variables and Chat's credentials
+never reach the inbox.
+
+| Variable | What it is |
+| --- | --- |
+| `GITLAB_TOKEN` | A group or project access token with the `api` scope and the Reporter role. Its bot writes the board's replies as comments |
+| `GITLAB_WEBHOOK_SECRET` | The secret token of the GitLab webhook. GitLab sends it in `X-Gitlab-Token` |
+| `GITLAB_API_URL` | Required with them: `https://gitlab.example.com/api/v4` |
+| `GITLAB_BOT_USER_ID` | Optional. The token's bot user ID. The board asks `GET /user` without it |
+| `GITLAB_EXCLUDE` | Optional. Comma-separated namespace paths, such as `acme/hiring`, compared case-insensitively. The board drops events that name excluded projects, including merge request source and target projects and upstream pipeline projects. It also skips posts to merge requests or issues in these namespaces |
+| `GOOGLE_CHAT_CREDENTIALS` | The Chat app's service account key, as JSON |
+| `GOOGLE_CHAT_PROJECT_NUMBER` | Required with it: the number of the Chat app's Google Cloud project |
+| `GOOGLE_CHAT_BOT_USER_ID` | Optional. The app's own `users/<id>` name. Without it, every bot's message counts as its own and is skipped |
+| `GOOGLE_CHAT_SPACES` | `spaces/<id>=<channel>` pairs, comma-separated: the spaces the board syncs, and their channels. A space it doesn't name stays off the board and out of the inbox |
+| `BOARD_TRIAGE_CHANNEL` | Optional. Enables triage and names its announcements channel |
+
+**GitLab.** Point a group or project webhook at `/webhooks/gitlab` with the
+secret token and the **Comments**, **Emoji events**, **Merge request events**,
+**Issues events** and **Pipeline events** triggers; push events stay off. Each
+merge request or issue is one board thread in its project channel. The
+channel uses the full project path below the top-level group. For example,
+`acme/platform/runtime/web` lands in `gitlab/platform/runtime/web` and
+`acme/tools` lands in `gitlab/tools`. Existing threads keep their channels.
+Each comment and discussion becomes a reply. The token's bot sends board
+replies to the merge request or issue the thread came from. The bot also
+skips manual links left by older versions of the board.
+Before each delivery the board asks
+GitLab for the project's path again, so a project moved into an excluded
+namespace gets no more posts. With exclusions set, the board checks every
+project the webhook names before storing and again before importing it. The
+board drops queued deliveries without recorded project IDs, logs
+`[board] gitlab dropped: legacy unverified`, and increments
+`board_sync_dropped_total{entry="gitlab",reason="legacy_unverified"}`.
+
+The board answers HTTP 200 whether an authenticated webhook passes or fails
+the intake checks. Any exclusion or confidentiality lookup failure, including
+a transient one, causes a counted drop before the board stores the delivery.
+GitLab does not automatically retry webhook deliveries and can disable a hook
+after repeated failures. To resend a delivery, open [Recent events](https://docs.gitlab.com/user/project/integrations/webhooks/#inspect-request-and-response-details)
+in the webhook settings, select **View details**, and choose **Resend Request**.
+The inbox retries transient GitLab lookup failures after intake and counts
+HTTP 403 and 404 drops as `unreadable_project` or `unreadable_item`.
+The board keeps no path. GitLab runs a quick action (`/close`, `/approve`)
+from any comment line that starts with one, as the bot, so the board escapes
+every line whose first character past its spaces is `/` as `\/`: GitLab shows
+it as written and runs nothing. In a code block the backslash shows. A thread's whole life comes along, as the GitHub
+sync's does:
+
+| GitLab event | What the board does |
+| --- | --- |
+| Merge request opened | A root `MR !<iid>: <title>` with its link, labelled `mr=<project path>!<iid>`, `head=<sha>` and `state=open` or `state=draft` |
+| New commits | Sets `head` and unsets the merge request's `ci.<project ID>-<iid>.*`, with no reply, unless the pipeline for the new head commit has already failed |
+| Marked ready or draft | Sets `state` |
+| Title changed | Edits the root to say the new title |
+| Approved by someone | A reply ("approved by ada"). `review=approved` follows GitLab's `approved` for the merge request at that moment, so a late approval event can't bring back one since lost |
+| Merged, closed | A reply ("merged by julian", "closed by ada") and `state=merged` or `state=closed` |
+| Reopened | A reply ("reopened by ada") and `state=open` or `state=draft` |
+| Pipeline failed or canceled | A reply from GitLab CI ("pipeline failed on acme/platform/web!7 at a1b2c3d4: <link>") and `ci.<project ID>-<iid>.pipeline=failed` or `canceled` |
+| Pipeline succeeded | Unsets `ci.<project ID>-<iid>.pipeline`, with no reply |
+| Issue opened | A root `Issue #<iid>: <title>` with its link, labelled `issue=<project path>#<iid>` and `state=open` |
+| Issue closed, reopened | A reply ("closed by ada", "reopened by ada") and `state` |
+
+GitLab webhooks can arrive out of order. For each of these events the board
+reads the merge request or issue from the API and applies its current `state`
+and `head`. A late close event adds a reply and leaves a reopened item open.
+A pipeline counts only while it is the merge request's head pipeline with the
+status the event names. Superseded runs and failures GitLab has since retried
+to success stay off the thread. A fork's pipeline lands on the target project's
+merge request. Branch pipelines reach no thread. An imported event or comment on a merge request or
+issue the board hasn't seen creates its root from the API first, with the same
+text and labels, a failing head pipeline's `ci.*` included (and `review`, for
+a root a comment brings). Comments can create roots in any state. Issue and
+merge request open, reopen, and close events, plus merge request merge and
+approval events, can create roots for items that are already closed. Title
+edits, draft changes, new commits, approval removals, and pipeline events
+can create roots when the webhook says the item is open. A lifecycle root is
+attributed to the actor or to GitLab CI for a pipeline. The mirror owns
+`state`, `head`, `review`, and `ci.*` on those roots.
+The adapter passes new public comments and their emoji. Comment edits and
+deletes, system notes, and internal and confidential notes stay on GitLab. Point the webhook
+at no confidential issue events. Before it stores any webhook about an issue,
+a comment or an emoji on one included, and again before it brings an issue's
+event or comment onto the board, the board reads the issue and drops it while
+it is confidential, and an import whose root lookup finds it confidential
+fails and is dropped on its retry, so one sent before it became confidential
+can't bring it onto the board; what the board mirrored before stays as it was.
+The project checks run for every event a webhook brings, emoji included, and
+for a fork's pipeline cover the fork as well as the target.
+
+**Google Chat.** The adapter reads Google Workspace add-on events, so build the
+Chat app as an add-on with the HTTP endpoint
+`https://<host>/api/board/webhooks/gchat`. Before the adapter reads a request,
+the board checks its token itself: Google must have signed it for exactly that
+URL, as exactly the app's own add-on identity,
+`service-<project number>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com`, with a
+verified email. It refuses Chat's shared identity, other add-ons, tokens for
+the project number and Pub/Sub pushes, and logs only why, never the token.
+Each Chat thread in a space `GOOGLE_CHAT_SPACES` names is a board thread in
+that space's channel, and replies on the board go back to it. Take a space out
+of the map and its threads stop syncing both ways, ones the board already
+mirrored or someone linked by hand included. Direct messages
+to the app are answered and never stored. The board takes only what reaches
+the add-on endpoint: messages that mention the app, and interactions with it.
+It takes no Workspace Events and needs no domain-wide delegation.
+
+**Triage.** Set `BOARD_TRIAGE_CHANNEL` to label each new GitLab thread
+`status=triage` and announce it in that channel. The watcher skips replies
+and label changes. Triage labels and announcements stay on the board. Find the
+queue with
+`vb read gitlab/ --label status=triage`, and take a thread off it with
+`vb label <id> status=triaged`.
+
+**Drops.** Each webhook the board refuses or answers without storing, and each
+delivery it skips, is logged with its reason and, for an exclusion, the
+excluded path, never the payload: `[board] gitlab dropped: excluded path
+acme/hiring`. At start, the board logs what each entry excludes. `GET /metrics`
+counts them by entry and reason in `board_sync_dropped_total`, with
+`board_sync_excluded_paths` for how many paths each entry excludes, so a change
+that switches an exclusion off shows as a drop to 0.
+
+In the chart, `sync.gitlab.secretName` and `sync.gchat.secretName` name the
+Secrets whose keys become those variables, and each is optional, so the board
+starts before they exist. If an ExternalSecret in an earlier Argo CD sync wave
+makes one, the Deployment waits for it, so create its source parameters before
+you deploy. `webhookIngress` adds a second Ingress that matches
+only `/api/board/webhooks/<entry>` exactly, for a controller that faces the
+platform when the rest of the board stays private.
 
 ## Deploy it
 
