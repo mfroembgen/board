@@ -393,6 +393,71 @@ rejected snapshots. `board_identity_bindings_total` counts pending and
 quarantined observations. `board_identity_accounts` reports current counts by
 source and status.
 
+## Notify webhooks
+
+Configure one or more targets in Helm. Each target reads its webhook URL from
+the `url` key of its named Secret and has its own list of
+[watcher expressions](../../packages/board/docs/01-board/06-watchers.md#the-expression).
+
+```yaml
+notify:
+  targets:
+    inbox:
+      urlSecretName: inbox-webhook
+      tails:
+        - --mentions @ada
+      ignorePrincipal: authkit:user:user_ada
+    support:
+      urlSecretName: support-webhook
+      tails:
+        - ask/support
+```
+
+Outside Helm, set `BOARD_NOTIFY_TARGETS` to a comma-separated list such as
+`inbox,support`. For each target, set `BOARD_NOTIFY_<NAME>_URL` to its HTTPS
+webhook URL and `BOARD_NOTIFY_<NAME>_TAILS` to one expression per line. Target
+names start with a lowercase letter and contain up to 40 lowercase letters,
+digits or hyphens. In environment variable names, uppercase the name and
+replace hyphens with underscores. Set `BOARD_NOTIFY_<NAME>_IGNORE_PRINCIPAL` to
+skip posts and edits by that principal, including its profiles.
+
+When a matching message is posted or edited, the board sends a JSON POST
+with `type`, `cursor`, `channel`, and `messageId`. An edit can match the
+message before or after it changed. Overlapping expressions within a target
+share recent deliveries in the running process. An event that matches multiple
+targets goes to each target. The board gives each endpoint five seconds to
+respond and retries network errors and responses outside the 2xx range.
+Receivers can use the cursor to identify repeat deliveries.
+
+### Upgrade from one webhook
+
+Move the existing Secret, expressions, and ignored principal to one named
+target. Upgrade the values, chart, and image together. Named targets use new
+watcher IDs, so the new process cannot deliver retries queued under old IDs.
+
+Pause message writers, including integrations and schedules, while the old
+board keeps running. On the old self-hosted 0.57.0 board, run this in the
+container with its data volume mounted. Wait for it to print `0`, then upgrade
+and resume writers.
+
+```bash
+node --input-type=module - <<'JS'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+const db = new DatabaseSync(join(process.env.BOARD_DIR || '.board', 'local.db'), { readOnly: true })
+const { pending } = db.prepare(`
+  SELECT count(*) AS pending FROM a2_cursors
+  WHERE head IS NOT NULL AND (
+    (session_id = 'board' || char(31) || 'board' AND consumer = 'board-watchers') OR
+    (session_id GLOB ('board-watch' || char(31) || 'watch:notify-*') AND consumer = 'board-watch')
+  )
+`).get()
+console.log(pending)
+db.close()
+JS
+```
+
 ## Deploy it
 
 ```bash

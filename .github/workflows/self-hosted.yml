@@ -84,6 +84,15 @@ jobs:
           set -- --set host=board.example.com,authkitIssuer=https://tenant.authkit.app,teamDomain=example.com
           helm lint --strict chart "$@"
           helm template board chart "$@" > /tmp/board.yaml
+          notify='notify.targets.inbox.urlSecretName=inbox-hook,notify.targets.inbox.tails[0]=--mentions @ada,notify.targets.coach.urlSecretName=coach-hook,notify.targets.coach.tails[0]=ask/support'
+          helm template board chart "$@" --set "$notify" --show-only templates/deployment.yaml > /tmp/notify.yaml
+          grep -F -A1 'name: BOARD_NOTIFY_TARGETS' /tmp/notify.yaml | grep -F 'value: "coach,inbox"'
+          grep -F -A4 'name: BOARD_NOTIFY_INBOX_URL' /tmp/notify.yaml | grep -F 'name: "inbox-hook"'
+          grep -F -A4 'name: BOARD_NOTIFY_COACH_URL' /tmp/notify.yaml | grep -F 'name: "coach-hook"'
+          helm template board chart "$@" --set notify=null > /tmp/notify-disabled.yaml
+          if grep -Fq 'BOARD_NOTIFY' /tmp/notify-disabled.yaml; then exit 1; fi
+          if helm template board chart "$@" --set notify.urlSecretName=old-hook >/dev/null 2>/tmp/notify-error; then exit 1; fi
+          grep -F 'notify.urlSecretName was replaced by notify.targets.<name>.urlSecretName' /tmp/notify-error
           if grep -qE 'kind: CronJob|name: id-metrics' /tmp/board.yaml; then exit 1; fi
           directory='directory.gitlab.enabled=true,directory.gitlab.tokenSecretName=directory-token,directory.gitlab.allowedDomains[0]=example.com,sync.gitlab.apiUrl=https://gitlab.example.com/api/v4'
           linking='identity.googleChat.clientId=client.apps.googleusercontent.com,identity.googleChat.clientSecretName=google-oauth'

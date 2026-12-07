@@ -9,6 +9,7 @@ import { createIdentityDb } from './identity.ts'
 import type { GoogleLinkOptions } from './google-identity.ts'
 import { authkitPeople, type PeopleOptions } from './people.ts'
 import { drops } from './drops.ts'
+import { notifyWatchers, type NotifyTarget } from './notify.ts'
 import { syncEntries, triage, type SyncOptions } from './sync.ts'
 
 export type AppOptions = {
@@ -21,6 +22,7 @@ export type AppOptions = {
   machines?: OidcTokensOptions
   browser?: Pick<BrowserOptions, 'clientId' | 'label'>
   sync?: SyncOptions
+  notify?: NotifyTarget[]
   identityMetricsToken?: string
   identity?: {
     directoryFile?: string
@@ -102,7 +104,10 @@ export function createApp(options: AppOptions) {
     basePath,
     authenticate: async (request) => (await people.authenticate(request)) ?? (await machines(request)),
     sync: syncEntries(options.sync ?? {}, options.url, dropped, rootOf, resolve),
-    watch: triageChannel ? { triage: triage(triageChannel) } : {},
+    watch: {
+      ...(triageChannel ? { triage: triage(triageChannel) } : {}),
+      ...notifyWatchers(options.notify ?? []),
+    },
   })
 
   const serve = async (request: Request) => untilExpiry(request, await team.fetch(request))

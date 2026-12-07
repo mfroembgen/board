@@ -125,6 +125,32 @@ spec:
             - name: GOOGLE_CHAT_SPACES
               value: {{ include "board.spaces" . | quote }}
             {{- end }}
+            {{- $notify := .Values.notify | default dict }}
+            {{- if and $notify.urlSecretName (not $notify.targets) }}
+            {{- fail "notify.urlSecretName was replaced by notify.targets.<name>.urlSecretName" }}
+            {{- end }}
+            {{- with $notify.targets }}
+            - name: BOARD_NOTIFY_TARGETS
+              value: {{ keys . | sortAlpha | join "," | quote }}
+            {{- range $name, $target := . }}
+            {{- $target = $target | default dict }}
+            {{- if not (regexMatch "^[a-z][a-z0-9-]{0,39}$" $name) }}
+            {{- fail "notify.targets names must start with a lowercase letter and have at most 40 lowercase letters, digits or hyphens" }}
+            {{- end }}
+            {{- $prefix := printf "BOARD_NOTIFY_%s" ($name | upper | replace "-" "_") }}
+            - name: {{ $prefix }}_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required (printf "notify.targets.%s.urlSecretName is required" $name) $target.urlSecretName | quote }}
+                  key: url
+            - name: {{ $prefix }}_TAILS
+              value: {{ join "\n" $target.tails | trim | required (printf "notify.targets.%s.tails is required" $name) | quote }}
+            {{- with $target.ignorePrincipal }}
+            - name: {{ $prefix }}_IGNORE_PRINCIPAL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.sync.triageChannel }}
             - name: BOARD_TRIAGE_CHANNEL
               value: {{ . | quote }}

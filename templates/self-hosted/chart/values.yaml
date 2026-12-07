@@ -35,6 +35,9 @@ sync:
     spaces: {}
   triageChannel: ""
 
+notify:
+  targets: {}
+
 directory:
   gitlab:
     enabled: false
