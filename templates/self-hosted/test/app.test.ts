@@ -25,7 +25,7 @@ async function issuer(iss: string) {
 const authkit = await issuer(AUTHKIT)
 const gitlab = await issuer(GITLAB)
 const emails: Record<string, string> = { user_ada: 'ada@example.com', user_eve: 'eve@elsewhere.test' }
-const app = createApp({
+const { fetch: app } = createApp({
   url: URL_,
   dir: { memory: true },
   people: {

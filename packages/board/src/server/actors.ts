@@ -68,11 +68,12 @@ export function resolveActor(principal: Principal, claims: Claims): ResolvedActo
   if (profile !== null && id.length > ACTOR_ID_MAX)
     throw badRequest(`this profile's name is ${profile.length} characters, and under ${principal.id} an actor's ID has room for ${Math.max(ACTOR_ID_MAX - principal.id.length - 1, 0)}`, 'invalid_profile')
   const via = viaOf(principal)
+  const fallbackName = via.environment !== null && via.environment !== 'production' ? `${via.name} (${via.environment})` : principal.handle
   const actor: Actor = {
     id,
     kind: profile === null ? principal.kind : 'agent',
     handle: profile === null ? principal.handle : `${principal.handle}/${profile}`,
-    name: claims.profile !== null ? profileShownName(claims.profile) : via.environment !== null && via.environment !== 'production' ? `${via.name} (${via.environment})` : principal.handle,
+    name: claims.profile !== null ? profileShownName(claims.profile) : principal.name ?? fallbackName,
     avatar: claims.avatar,
     ...(profile === null ? {} : { via }),
   }

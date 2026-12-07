@@ -4,6 +4,7 @@ import type { Board } from '@vercel/board'
 import { Activity } from './activity.tsx'
 import * as board from './board.ts'
 import { Channel } from './channel.tsx'
+import { toast } from './chrome.ts'
 import { Toasts } from './feed.tsx'
 import { NameGate } from './gate.tsx'
 import { Inbox } from './inbox.tsx'
@@ -90,6 +91,14 @@ export function App({ team, base = '', shared = false }: { team: Board; base?: s
   const known = useMemo(() => knownLabels(state), [state.messages])
   const viewer = useMemo(() => (state.me ? board.viewerOf(state.me) : null), [state.me])
 
+  useEffect(() => {
+    if (!viewer) return
+    const linked = document.querySelector('meta[name="board-google-chat-link"][content="linked-now"]')
+    if (!linked) return
+    linked.setAttribute('content', 'linked')
+    toast('Google account linked')
+  }, [viewer])
+
   if (naming) return <NameGate done={() => setNaming(false)} />
   if (failed) return <div className="boot error">Error: {failed}</div>
   if (!state.me || !viewer) return <div className="boot">Connecting…</div>
@@ -135,6 +144,11 @@ export function App({ team, base = '', shared = false }: { team: Board; base?: s
         </nav>
       )}
       <main className="main">
+        {document.querySelector('meta[name="board-google-chat-link"][content="pending"]') && (
+          <div className="google-link-prompt">
+            <a href="/settings/google-chat">Link your Google account to connect GitLab and Chat</a>
+          </div>
+        )}
         {current.view === 'page' && <current.page.show key={current.page.path} lead={expand} />}
         {current.view === 'inbox' && (
           <Inbox
