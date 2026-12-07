@@ -67,6 +67,40 @@ spec:
             - name: SIGN_IN_LABEL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.sync.gitlab.apiUrl }}
+            - name: GITLAB_API_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.sync.gitlab.excludedPaths }}
+            - name: GITLAB_EXCLUDE
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.sync.gchat.projectNumber }}
+            - name: GOOGLE_CHAT_PROJECT_NUMBER
+              value: {{ int64 . | toString | quote }}
+            {{- end }}
+            {{- with .Values.sync.gchat.botUserId }}
+            - name: GOOGLE_CHAT_BOT_USER_ID
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.sync.gchat.spaces }}
+            - name: GOOGLE_CHAT_SPACES
+              value: {{ include "board.spaces" . | quote }}
+            {{- end }}
+            {{- with .Values.sync.triageChannel }}
+            - name: BOARD_TRIAGE_CHANNEL
+              value: {{ . | quote }}
+            {{- end }}
+          {{- if or .Values.sync.gitlab.secretName .Values.sync.gchat.secretName }}
+          envFrom:
+            {{- range list .Values.sync.gitlab.secretName .Values.sync.gchat.secretName }}
+            {{- if . }}
+            - secretRef:
+                name: {{ . }}
+                optional: true
+            {{- end }}
+            {{- end }}
+          {{- end }}
           volumeMounts:
             - name: data
               mountPath: /data
