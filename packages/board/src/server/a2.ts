@@ -5,11 +5,12 @@ import { A2Error, idempotentId, reducer } from 'experimental-a2'
 import { consumer, createServer, type A2Scheduler, type ConsumerContext } from 'experimental-a2/server'
 import { boardContract, inboxContract, INBOXES_SESSION, inboxSession, SCHEDULES_SESSION, type InboxEvent } from '../contract/contract.ts'
 import { BOARD_SESSION, type BoardEvent, type BoardEvents } from '../contract/events.ts'
+import { directory, resolveIdentities, type ResolveIdentities } from './identities.ts'
 import { createTrust } from './trust.ts'
 import { createSchemas } from './schemas.ts'
 import type { ExternalAuthor, Link, Origin } from '../contract/external.ts'
 import { actorsReducer, channelsReducer } from '../contract/reducers.ts'
-import { type Actor, type ExternalCopy, type Message } from '../contract/folds.ts'
+import { type Actor, type ActorsState, type ExternalCopy, type Message } from '../contract/folds.ts'
 import { importedHandle, shownName, userIdOf } from '../contract/profiles.ts'
 import { extractMentions, isEmail, replaceMentions } from '../contract/mentions.ts'
 import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX, IMPORT_BYTES_MAX, MESSAGE_TEXT_MAX, platformAvatar, RemoteWatcherId, type Labels } from '../contract/schemas.ts'
@@ -59,6 +60,7 @@ export type A2Options = {
    * platform's files where they are. `local()` always passes one.
    */
   blob?: BlobStore
+  identities?: ResolveIdentities | undefined
 }
 
 const boardServer = (options: A2Options) =>
@@ -300,7 +302,13 @@ function build(options: A2Options, binding: BoardBinding) {
   })
   const session = server.session(BOARD_SESSION)
   const reads = createReads(store.tables, session, projection)
-  const writes: WriteContext = { session, reads }
+  const resolve = options.identities
+  const localIdentities: ResolveIdentities | undefined = resolve && (async () => {
+    const { byOwner } = await registry.state()
+    if (Object.values(byOwner).some(({ sync }) => sync.length > 0)) return undefined
+    return resolve()
+  })
+  const writes: WriteContext = { session, reads, identities: localIdentities }
 
   /** Sync's inbound: each platform event board()'s sync pushed here, one platform thread at a time. */
   const inbound = consumer({
@@ -463,6 +471,42 @@ function build(options: A2Options, binding: BoardBinding) {
       throw forbidden(`this token doesn't sync ${source.key} here: its board registers its sync entries`)
   }
 
+  const identitiesFor = (caller: Caller, access: Access) =>
+    resolveIdentities(access, ownSync(caller) ? undefined : localIdentities)
+
+  function sourceActors(state: ActorsState, visible: Set<string> | null, wanted: Set<string> | null) {
+    return (wanted ? [...wanted].flatMap((id) => (Object.hasOwn(state.byId, id) ? [state.byId[id]!] : [])) : Object.values(state.byId))
+      .filter((actor) => visible === null || visible.has(actor.id))
+      .sort((a, b) => a.handle.localeCompare(b.handle))
+      .map((found) => {
+        const { host: _host, via: _via, ...actor } = found
+        const via = viaOfRecord(found)
+        return via ? { ...actor, via } : actor
+      })
+  }
+
+  const settlementActors: ProtocolMethods['actors'] = async (caller, _query, _signal) => {
+    const { principal, actor } = await identityOf(caller)
+    const { access } = principal
+    const { state, index } = await session.state(actorsReducer)
+    const visible = access.readsAll ? null : await actorsIn(access)
+    visible?.add(actor.id)
+    return { actors: sourceActors(state, visible, null), cursor: ref(index) }
+  }
+
+  async function sourceThread(caller: Caller, id: string, signal: AbortSignal) {
+    const { principal } = await identityOf(caller)
+    const at = messageAt(id)
+    const message = await reads.message(at, signal)
+    if (!message || !principal.access.readable(message.channel)) throw notFound(`message not found: #${at}`, 'message_not_found')
+    return { access: principal.access, ...await reads.thread(message.re ?? message.id, signal) }
+  }
+
+  async function settlementWriters(caller: Caller, id: string, signal: AbortSignal) {
+    const { messages } = await sourceThread(caller, id, signal)
+    return messages.map(({ by }) => by.actor)
+  }
+
   const methods: ProtocolMethods = {
     async discovery() {
       // As its own code sees it: board() answers a request with who the board is to it, the URL it
@@ -514,22 +558,18 @@ function build(options: A2Options, binding: BoardBinding) {
       const { principal, actor } = (await identityOf(caller))
       const { state, index } = await session.state(actorsReducer)
       // A reader of every channel sees everyone; anyone else, who wrote, was mentioned by ID, or reacted where they read, and themselves.
-      let seen: ((id: string) => boolean) | null = null
-      if (!principal.access.readsAll) {
-        const ids = await actorsIn(principal.access)
-        ids.add(actor.id)
-        seen = (id) => ids.has(id)
-      }
+      const visible = principal.access.readsAll ? null : await actorsIn(principal.access)
+      visible?.add(actor.id)
+      const { identities } = await identitiesFor(caller, principal.access)
       const wanted = only ? new Set(only) : null
-      const actors = (wanted ? [...wanted].flatMap((id) => (Object.hasOwn(state.byId, id) ? [state.byId[id]!] : [])) : Object.values(state.byId))
-        .filter((a) => seen === null || seen(a.id))
-        .sort((a, b) => a.handle.localeCompare(b.handle))
-        .map((found) => {
-          const { host: _host, via: _via, ...a } = found
-          const via = viaOfRecord(found)
-          return { ...a, ...(via ? { via } : {}), ...(verifiedRecord(found) ? { verified: true as const } : {}) }
-        })
-      return { actors, cursor: ref(index) }
+      if (identities) {
+        const actors = directory(state, identities, wanted).map((actor) => {
+          const via = viaOfRecord(actor)
+          return via ? { ...actor, via } : actor
+        }).sort((a, b) => a.handle.localeCompare(b.handle))
+        return { actors, cursor: ref(index) }
+      }
+      return { actors: sourceActors(state, visible, wanted), cursor: ref(index) }
     },
     async channelMessages(caller, query) {
       const { principal } = (await identityOf(caller))
@@ -540,7 +580,7 @@ function build(options: A2Options, binding: BoardBinding) {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         limit,
       })
-      const reader = await reads.reader(principal.access, messages)
+      const reader = { ...await reads.reader(principal.access, messages), ...await identitiesFor(caller, principal.access) }
       // A page after a cursor that its limit cut short stops at its last message, so reading on from its cursor
       // reaches the rest; any other has all there is, up to where the board is now.
       const stopped = query.after !== undefined && messages.length === limit ? messages.at(-1)!.id : position
@@ -549,13 +589,15 @@ function build(options: A2Options, binding: BoardBinding) {
     async threads(caller, query) {
       const { principal, actor } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
-      const { filter, through } = await readable(toMessageFilter(query, { me: { id: actor.id, handle: actor.handle }, actors, access: principal.access }), principal.access)
+      const { access } = principal
+      const identity = await identitiesFor(caller, access)
+      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, ...identity }), access)
       const { threads, position, older } = await reads.threads(filter, {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         ...(query.before !== undefined ? { before: olderAt(query.before) } : {}),
         limit: query.limit ?? 50,
       })
-      const reader = await reads.reader(principal.access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root])))
+      const reader = { ...await reads.reader(access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), ...identity }
       return {
         threads: threads.map((t) => ({ message: view(t.root, actors, reader), replies: t.replies, last: t.last && view(t.last, actors, reader) })),
         cursor: ref(Math.min(position, through)),
@@ -563,18 +605,15 @@ function build(options: A2Options, binding: BoardBinding) {
       }
     },
     async message(caller, { id, after, limit }, signal) {
-      const { principal } = (await identityOf(caller))
-      const at = messageAt(id)
-      const message = await reads.message(at, signal)
-      if (!message || !principal.access.readable(message.channel)) throw notFound(`message not found: #${at}`, 'message_not_found')
-      const [{ messages, cursor }, { state: actors }] = await Promise.all([reads.thread(message.re ?? message.id, signal), session.state(actorsReducer)])
+      const { access, messages, cursor } = await sourceThread(caller, id, signal)
+      const { state: actors } = await session.state(actorsReducer)
       const [root, ...all] = messages
       // The replies after one of its messages, the first `limit` of them; or with no message, the newest.
       const from = after === undefined ? 0 : messages.findIndex((each) => each.id === messageAt(after))
       if (from === -1) throw new HttpError(400, 'invalid_request', `after: ${after} isn't a message of this thread`)
       const rest = all.slice(from)
       const replies = limit === undefined ? rest : after === undefined ? rest.slice(-limit) : rest.slice(0, limit)
-      const reader = await reads.reader(principal.access, messages)
+      const reader = { ...await reads.reader(access, messages), ...await identitiesFor(caller, access) }
       return {
         message: view(root!, actors, reader),
         replies: replies.map((reply) => view(reply, actors, reader)),
@@ -841,7 +880,11 @@ function build(options: A2Options, binding: BoardBinding) {
       const { principal, actor } = (await identityOf(caller))
       const after = query.after !== undefined ? cursorAt(query.after) : undefined
       const { state: actors } = await session.state(actorsReducer)
-      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: { id: actor.id, handle: actor.handle }, actors, access: principal.access }
+      const { access } = principal
+      const identity = await identitiesFor(caller, access)
+      const viewer = principal.kind === 'person' ? { id: principal.id, handle: principal.handle } : undefined
+      const refreshIdentity = localIdentities && access.readsAll && !ownSync(caller) ? () => identitiesFor(caller, access) : undefined
+      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, ...identity, refreshIdentity }
       const { events, cursor } = query.last !== undefined ? await lastFeed(feed, query.last, signal) : await pollFeed(feed, (query.wait ?? 0) * 1000, signal)
       return { events, cursor: ref(cursor) }
     },
@@ -1396,6 +1439,8 @@ function build(options: A2Options, binding: BoardBinding) {
   const servers = [server, inboxServer, schedules.server, registry.server, tasks.server, watchers.server]
   return {
     methods,
+    settlementActors,
+    settlementWriters,
     schedules,
     trust: access.trust,
     /** The scheduler's callback, for every A2 server behind the board. */
@@ -1439,6 +1484,8 @@ export function a2(options: A2Options) {
     ...methods,
     // Everything it answers is the protocol's.
     routes: [] as BackendRoute[],
+    settlementActors: async (...args: Parameters<ProtocolMethods['actors']>) => (await ready()).settlementActors(...args),
+    settlementWriters: async (...args: Parameters<NonNullable<Backend['settlementWriters']>>) => (await ready()).settlementWriters(...args),
     // The board lives here: board() lets its people and own deployments in by default.
     keeps: true,
     // Its grants, in its log: board() checks requests against them.

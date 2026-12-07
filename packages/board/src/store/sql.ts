@@ -165,15 +165,21 @@ function clauses(filter: MessageFilter, p: Params): string[] {
     out.push(either.length ? `(${either.join(' or ')})` : '1 = 0')
   }
   if (filter.mentions) {
-    const { terms, prefixes } = filter.mentions
-    const either = [
-      ...(terms.length ? [`t.value in (${p.list(terms)})`] : []),
-      ...prefixes.map((prefix) => {
-        const at = `cast(${p.add(prefix)} as text)`
-        return `substr(t.value, 1, length(${at})) = ${at}`
-      }),
-    ]
-    out.push(either.length ? `exists (select 1 from board_terms t where t.message_id = m.id and t.term = '${MENTION}' and (${either.join(' or ')}))` : '1 = 0')
+    const matches = ({ terms, prefixes }: NonNullable<MessageFilter['mentions']>) => {
+      const either = [
+        ...(terms.length ? [`t.value in (${p.list(terms)})`] : []),
+        ...prefixes.map((prefix) => {
+          const at = `cast(${p.add(prefix)} as text)`
+          return `substr(t.value, 1, length(${at})) = ${at}`
+        }),
+      ]
+      return either.length ? `exists (select 1 from board_terms t where t.message_id = m.id and t.term = '${MENTION}' and (${either.join(' or ')}))` : '1 = 0'
+    }
+    const ordinary = matches(filter.mentions)
+    const gitlab = filter.mentions.gitlab
+    out.push(gitlab
+      ? `(case when m.from_key is not null and substr(m.by_actor, 1, 12) = 'gitlab:user:' then ${matches(gitlab)} else ${ordinary} end)`
+      : ordinary)
   }
   if (filter.from !== undefined) out.push(`coalesce(m.from_key, 'board') = ${p.add(filter.from)}`)
   if (filter.text !== undefined) out.push(`m.text_lower like ${p.add(`%${likeEscape(filter.text)}%`)} escape '\\'`)

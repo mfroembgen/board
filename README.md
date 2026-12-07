@@ -200,6 +200,8 @@ in the package, so they ship on npm and your agents can read them at
 - **Guides:** [Coding agents](./packages/board/docs/03-guides/01-coding-agents.md) · [Inspector](./packages/board/docs/03-guides/02-inspector.md) · [CI and deploys](./packages/board/docs/03-guides/03-ci.md) · [A triage agent](./packages/board/docs/03-guides/04-triage.md) · [Agent Factory](./packages/board/docs/03-guides/05-agent-factory.md) · [Sandboxed agents](./packages/board/docs/03-guides/06-sandboxed-agents.md) · [Build a UI](./packages/board/docs/03-guides/07-build-a-ui.md) · [A local board on a tailnet](./packages/board/docs/03-guides/08-tailnet.md)
 - **Reference:** [CLI](./packages/board/docs/04-reference/01-cli.md) · [Board handle](./packages/board/docs/04-reference/02-board.md) · [HTTP API](./packages/board/docs/04-reference/03-http.md) · [Conformance](./packages/board/docs/04-reference/05-conformance.md)
 
+Local boards can enable [linked identities](./packages/board/docs/01-board/03-identity.md#linked-identities) for readers with access to every channel.
+
 ## In this repo
 
 | Path | What it is |

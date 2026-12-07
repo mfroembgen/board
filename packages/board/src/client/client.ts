@@ -49,7 +49,7 @@ import type {
   TypingResult,
 } from '../api/routes.ts'
 import { ACTORS_BY_ID_MAX } from '../api/routes.ts'
-import type { Actor } from '../contract/folds.ts'
+import type { ActorDirectoryEntry } from '../api/routes.ts'
 import type { Mentioned } from '../contract/mentions.ts'
 import { ATTACHMENT_BYTES_MAX, DIRECT_UPLOAD_BYTES_MAX, typeOf } from '../contract/files.ts'
 import type { Attachment } from '../contract/schemas.ts'
@@ -626,7 +626,7 @@ export function createBoardClient(options: ClientOptions) {
      * have, or you may not see, is left out. A board from before `id` answers everyone.
      */
     actors: async (query: { id?: readonly string[] } = {}) => {
-      type Listed = { actors: (Actor & Pick<ActorView, 'verified'>)[] }
+      type Listed = { actors: ActorDirectoryEntry[] }
       if (query.id === undefined) return (await call<Listed>('GET', '/actors')).actors
       const ids = [...new Set(query.id)]
       const batches = Array.from({ length: Math.ceil(ids.length / ACTORS_BY_ID_MAX) }, (_, n) => ids.slice(n * ACTORS_BY_ID_MAX, (n + 1) * ACTORS_BY_ID_MAX))

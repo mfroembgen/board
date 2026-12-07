@@ -172,6 +172,8 @@ export type Trust = {
  * it verified. A backend stores and answers, honoring what each caller may do.
  */
 export interface Backend extends ProtocolMethods {
+  settlementActors?: ProtocolMethods['actors']
+  settlementWriters?(caller: Caller, id: string, signal: AbortSignal): Promise<string[]>
   /** Routes of its own, beside the protocol: one at a protocol route's path takes its place. */
   readonly routes: readonly BackendRoute[]
   /**
