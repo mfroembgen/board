@@ -172,7 +172,7 @@ sync's does:
 
 | GitLab event | What the board does |
 | --- | --- |
-| Merge request opened | A root `MR !<iid>: <title>` with its link, labelled `mr=<project path>!<iid>`, `head=<sha>` and `state=open` or `state=draft` |
+| Merge request opened | A root `MR !<iid>: <title>` with its link, labelled `mr=<project path>!<iid>`, `author=<username>`, `head=<sha>` and `state=open` or `state=draft` |
 | New commits | Sets `head` and unsets the merge request's `ci.<project ID>-<iid>.*`, with no reply, unless the pipeline for the new head commit has already failed |
 | Marked ready or draft | Sets `state` |
 | Title changed | Edits the root to say the new title |
@@ -181,12 +181,15 @@ sync's does:
 | Reopened | A reply ("reopened by ada") and `state=open` or `state=draft` |
 | Pipeline failed or canceled | A reply from GitLab CI ("pipeline failed on acme/platform/web!7 at a1b2c3d4: <link>") and `ci.<project ID>-<iid>.pipeline=failed` or `canceled` |
 | Pipeline succeeded | Unsets `ci.<project ID>-<iid>.pipeline`, with no reply |
-| Issue opened | A root `Issue #<iid>: <title>` with its link, labelled `issue=<project path>#<iid>` and `state=open` |
+| Issue opened | A root `Issue #<iid>: <title>` with its link, labelled `issue=<project path>#<iid>`, `author=<username>` and `state=open` |
 | Issue closed, reopened | A reply ("closed by ada", "reopened by ada") and `state` |
 
 GitLab webhooks can arrive out of order. For each of these events the board
-reads the merge request or issue from the API and applies its current `state`
-and `head`. A late close event adds a reply and leaves a reopened item open.
+reads the merge request or issue from the API and applies its current `state`,
+`head` and `author`, the author's GitLab username in lowercase. A root made
+before the board labelled authors, or whose author was renamed, gets the
+current one with the next of these events the board applies; comments leave
+it as is. A late close event adds a reply and leaves a reopened item open.
 A pipeline counts only while it is the merge request's head pipeline with the
 status the event names. Superseded runs and failures GitLab has since retried
 to success stay off the thread. A fork's pipeline lands on the target project's
@@ -199,7 +202,8 @@ approval events, can create roots for items that are already closed. Title
 edits, draft changes, new commits, approval removals, and pipeline events
 can create roots when the webhook says the item is open. A lifecycle root is
 attributed to the actor or to GitLab CI for a pipeline. The mirror owns
-`state`, `head`, `review`, and `ci.*` on those roots.
+`state`, `head`, `review`, `author`, and `ci.*` on those roots, and unsets
+`author` when GitLab returns the author without a username.
 The adapter passes new public comments and their emoji. Comment edits and
 deletes, system notes, and internal and confidential notes stay on GitLab. Point the webhook
 at no confidential issue events. Before it stores any webhook about an issue,
@@ -406,6 +410,8 @@ notify:
       urlSecretName: inbox-webhook
       tails:
         - --mentions @ada
+        - gitlab/ --label author=ada --label review=approved --text "approved by "
+        - gitlab/ --label author=ada --by gitlab:user:gitlab-ci --text "pipeline failed on "
       ignorePrincipal: authkit:user:user_ada
     support:
       urlSecretName: support-webhook

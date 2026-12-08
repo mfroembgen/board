@@ -9,6 +9,7 @@ import { local } from '@vercel/board/backend-local'
 import { drops } from '../src/drops.ts'
 import { gitlab } from '../src/gitlab.ts'
 import { createIdentityDb, resetGitLabDirectory } from '../src/identity.ts'
+import { notifyFromEnv } from '../src/notify.ts'
 import { syncFromEnv, type SyncOptions } from '../src/sync.ts'
 import { asAda, board, channel, eventually, inbox, read, recordLegacyLink, thread, until, URL_, type App } from './sync-board.ts'
 
@@ -46,6 +47,8 @@ const issueItem = (extra: Record<string, unknown> = {}) => ({
 })
 
 let api: Record<string, unknown> = {}
+const NOTIFY_URL = 'https://notify.test/inbox'
+const notified: string[] = []
 const posted: string[] = []
 const bodies: string[] = []
 const logged: string[] = []
@@ -72,6 +75,10 @@ const setItem = (path: string, extra: Record<string, unknown>) => void (api[path
 
 mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input instanceof Request ? input.url : input)
+  if (url === NOTIFY_URL) {
+    notified.push((JSON.parse(String(init?.body)) as { messageId: string }).messageId)
+    return new Response(null, { status: 202 })
+  }
   if (!url.startsWith(GITLAB_API)) return new Response('not found', { status: 404 })
   const path = new URL(url).pathname.slice(new URL(GITLAB_API).pathname.length)
   if ((init?.method ?? 'GET') !== 'GET') {
@@ -244,7 +251,7 @@ test('a GitLab comment with the webhook secret lands in its project channel, one
   const root = await mergeRequestRoot(app)
   assert.equal(root.text, `MR !7: Ship the export page\n${MR_URL}/7`)
   const found = await until(app, root.id, ({ replies }) => replies.length === 2)
-  assert.deepEqual(found.message.labels, { mr: 'acme/platform/web!7', state: 'open', head: 'a1b2c3d4e5f6a7b8' })
+  assert.deepEqual(found.message.labels, { mr: 'acme/platform/web!7', author: 'bo', state: 'open', head: 'a1b2c3d4e5f6a7b8' })
   assert.deepEqual(repliesOf(found).sort(), ['looks good', 'one more thing'])
   assert.deepEqual((await read<{ channels: unknown[] }>(app, '/channels?prefix=triage')).channels, [])
 })
@@ -385,7 +392,7 @@ test("a merge request's life is one thread: its state, title, approvals and merg
   await gitlabHook(app, 'Merge Request Hook', mergeRequest('open'))
   const root = await mergeRequestRoot(app)
   assert.equal(root.text, `MR !7: Ship the export page\n${MR_URL}/7`)
-  assert.deepEqual(root.labels, { mr: 'acme/platform/web!7', state: 'draft', head: 'a1b2c3d4e5f6a7b8' })
+  assert.deepEqual(root.labels, { mr: 'acme/platform/web!7', author: 'bo', state: 'draft', head: 'a1b2c3d4e5f6a7b8' })
 
   setItem(mr, { draft: false })
   await gitlabHook(app, 'Merge Request Hook', mergeRequest('update', { changes: { draft: { previous: true, current: false } } }))
@@ -402,6 +409,82 @@ test("a merge request's life is one thread: its state, title, approvals and merg
   const merged = await until(app, root.id, ({ message, replies }) => message.labels.state === 'merged' && replies.length === 3)
   assert.deepEqual(repliesOf(merged), ['approved by ada', 'approved by bo', 'merged by julian'])
   assert.ok(merged.replies.every((reply) => reply.labels.status === undefined))
+})
+
+test("a merge request's root learns its author's GitLab username from the next event, and follows a rename", async () => {
+  const app = board({ gitlab: gitlabSync() })
+  const mr = '/projects/42/merge_requests/7'
+  setItem(mr, { author: {} })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('open'))
+  const root = await mergeRequestRoot(app)
+  assert.equal(root.labels.author, undefined)
+
+  setItem(mr, { author: { id: 7, username: 'Marco', name: 'Marco' } })
+  setItem(`${mr}/approvals`, { approved: true })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('approved', { by: 'ada' }))
+  await until(app, root.id, ({ message }) => message.labels.author === 'marco' && message.labels.review === 'approved')
+
+  setItem(mr, { author: { id: 7, username: 'marco.f', name: 'Marco' }, head_pipeline: { id: 300, status: 'failed', sha: 'a1b2c3d4e5f6a7b8' } })
+  await gitlabHook(app, 'Pipeline Hook', pipeline(300, 'failed'))
+  await until(app, root.id, ({ message }) => message.labels.author === 'marco.f' && message.labels['ci.42-7.pipeline'] === 'failed')
+
+  setItem(mr, { author: {} })
+  setItem(`${mr}/approvals`, { approved: false })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('unapproved', { by: 'bo' }))
+  await until(app, root.id, ({ message }) => message.labels.author === undefined && message.labels.review === undefined)
+})
+
+test("a notify tail on the author label wakes for approvals and failed pipelines on that person's merge requests only", async () => {
+  notified.length = 0
+  const notify = notifyFromEnv({
+    BOARD_NOTIFY_TARGETS: 'inbox',
+    BOARD_NOTIFY_INBOX_URL: NOTIFY_URL,
+    BOARD_NOTIFY_INBOX_TAILS: [
+      'gitlab/ --label author=marco --label review=approved --text "approved by "',
+      'gitlab/ --label author=marco --by gitlab:user:gitlab-ci --text "pipeline failed on "',
+    ].join('\n'),
+  })
+  const app = board({ gitlab: gitlabSync() }, undefined, undefined, undefined, notify)
+  const mr = '/projects/42/merge_requests/7'
+  const failing = (id: number) => ({ head_pipeline: { id, status: 'failed', sha: 'a1b2c3d4e5f6a7b8' } })
+  const marco = { author: { id: 7, username: 'marco', name: 'Marco' } }
+  setItem(mr, { author: {} })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('open'))
+  const root = await mergeRequestRoot(app)
+  const replies = (count: number) => until(app, root.id, ({ replies }) => replies.length === count)
+
+  setItem(mr, { author: { id: 6, username: 'bo', name: 'Bo' }, ...failing(300) })
+  setItem(`${mr}/approvals`, { approved: true })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('approved', { by: 'ada' }))
+  await replies(1)
+  await gitlabHook(app, 'Pipeline Hook', pipeline(300, 'failed'))
+  await replies(2)
+
+  setItem(mr, marco)
+  setItem(`${mr}/approvals`, { approved: false })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('approval', { by: 'ada' }))
+  await replies(3)
+  await gitlabHook(app, 'Note Hook', note(1001, 'd1', 'the pipeline failed on main, approved by ada'))
+  await replies(4)
+
+  setItem(`${mr}/approvals`, { approved: true })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('approved', { by: 'bo' }))
+  await replies(5)
+  setItem(mr, failing(301))
+  await gitlabHook(app, 'Pipeline Hook', pipeline(301, 'failed'))
+  const [approval, failure] = (await replies(6)).replies.slice(4).map((reply) => reply.id)
+
+  setItem('/projects/42/merge_requests/8', { ...marco, ...failing(310) })
+  await gitlabHook(app, 'Pipeline Hook', pipeline(310, 'failed', { iid: 8 }))
+  const other = await mergeRequestRoot(app, 8)
+  await until(app, other.id, ({ replies }) => replies.length === 1)
+  setItem('/projects/42/merge_requests/8/approvals', { approved: true })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('approved', { iid: 8, by: 'ada' }))
+  const [firstFailure, lastApproval] = (await until(app, other.id, ({ replies }) => replies.length === 2)).replies.map((reply) => reply.id)
+
+  const expected = [approval!, failure!, firstFailure!, lastApproval!].sort()
+  await eventually(async () => (expected.every((id) => notified.includes(id)) ? true : undefined))
+  assert.deepEqual([...notified].sort(), expected)
 })
 
 test('a close that arrives after the reopen still says so, and leaves the state GitLab has', async () => {
@@ -530,6 +613,7 @@ test('an issue or merge request from before the sync gets its root from GitLab w
   const closed = await eventually(async () => (await channel(app, PROJECT_CHANNEL)).find((message) => message.labels.issue === 'acme/platform/web#3'))
   assert.equal(closed.text, 'Issue #3: Export page is blank\nhttps://gitlab.test/acme/platform/web/-/issues/3')
   assert.equal(closed.labels.state, 'closed')
+  assert.equal(closed.labels.author, 'ada')
   assert.deepEqual(repliesOf(await until(app, closed.id, ({ replies }) => replies.length === 1)), ['closed by bo'])
 
   setItem('/projects/42/merge_requests/7', { head_pipeline: { id: 300, status: 'failed', sha: 'a1b2c3d4e5f6a7b8' } })
