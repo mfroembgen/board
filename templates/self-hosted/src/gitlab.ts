@@ -109,13 +109,16 @@ function headFailure(project: number | string, item: Noteable): Record<string, s
   return { [pipelineLabel(project, item.iid)]: head.status! }
 }
 
+const authorLabel = (item: Noteable): Record<string, string> =>
+  item.author?.username ? { author: item.author.username.toLowerCase() } : {}
+
 function rootOf(project: number | string, kind: Kind, item: Noteable): Omit<SyncRoot, 'raw'> {
   const author = authorOf(item.author)
   if (kind === 'mr') {
-    const labels = { mr: item.references?.full ?? '', state: mergeRequestState(item), ...(item.sha ? { head: item.sha } : {}), ...headFailure(project, item) }
+    const labels = { mr: item.references?.full ?? '', ...authorLabel(item), state: mergeRequestState(item), ...(item.sha ? { head: item.sha } : {}), ...headFailure(project, item) }
     return { text: `MR !${item.iid}: ${item.title}\n${item.web_url}`, labels, author }
   }
-  const labels = { issue: item.references?.full ?? '', state: item.state === 'closed' ? 'closed' : 'open' }
+  const labels = { issue: item.references?.full ?? '', ...authorLabel(item), state: item.state === 'closed' ? 'closed' : 'open' }
   return { text: `Issue #${item.iid}: ${item.title}\n${item.web_url}`, labels, author }
 }
 
@@ -335,15 +338,16 @@ export function gitlab(
 
   const reconciled = async (event: Lifecycle, project: string, kind: Kind, item: Noteable, kept: Kept): Promise<SyncOverrides | null> => {
     const current = rootOf(project, kind, item)
-    const state = kind === 'mr' ? { state: current.labels.state!, ...(item.sha ? { head: item.sha } : {}) } : { state: current.labels.state! }
-    const overrides: SyncOverrides = { labels: { ...event.labels, ...state }, root: () => ({ text: current.text, labels: current.labels }) }
+    const state = { ...authorLabel(item), state: current.labels.state!, ...(kind === 'mr' && item.sha ? { head: item.sha } : {}) }
+    const unset = item.author?.username ? [] : ['author']
+    const overrides: SyncOverrides = { labels: { ...event.labels, ...state }, unset, root: () => ({ text: current.text, labels: current.labels }) }
     if (event.type === 'mr.synchronized') return { ...overrides, labels: { ...overrides.labels, ...headFailure(project, item) } }
     if (APPROVAL_EVENTS.includes(event.type)) {
       const approved = await requiredItem(approvedOf(project, String(item.iid)))
       if (approved === null) return null
       const { review: _, ...labels } = overrides.labels!
       if (approved) return { ...overrides, labels: { ...labels, review: 'approved' } }
-      return { ...overrides, labels, unset: ['review'] }
+      return { ...overrides, labels, unset: [...unset, 'review'] }
     }
     if (!event.type.startsWith('ci.')) return overrides
     const head = item.head_pipeline

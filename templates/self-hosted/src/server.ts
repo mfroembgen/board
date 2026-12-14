@@ -1,5 +1,6 @@
 import { serve } from 'srvx'
 import { createApp, type AppOptions } from './app.ts'
+import { notifyFromEnv } from './notify.ts'
 import { syncFromEnv } from './sync.ts'
 
 function env(name: string, fallback?: string): string {
@@ -22,6 +23,7 @@ const app = createApp({
   people: { issuer: env('AUTHKIT_ISSUER'), domain: env('TEAM_DOMAIN') },
   browser: { clientId: process.env.AUTHKIT_CLIENT_ID || undefined, label: process.env.SIGN_IN_LABEL || undefined },
   sync: syncFromEnv(process.env),
+  notify: notifyFromEnv(process.env),
   identity,
   identityMetricsToken: BOARD_IDENTITY_METRICS_PORT ? env('BOARD_IDENTITY_METRICS_TOKEN') : undefined,
 })
