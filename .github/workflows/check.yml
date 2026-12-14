@@ -7,7 +7,7 @@ on:
   push:
     # board/** too: a run for a PR a bot opened can wait for someone to approve it, so the push's run
     # is the one that reports `check` on a factory PR's head.
-    branches: [main, "board/**"]
+    branches: [main, "board/**", "fork-sync/**"]
   merge_group:
 
 permissions:
