@@ -1,8 +1,10 @@
 import { TriggerMenu, TriggerMenuContent, TriggerMenuInput, TriggerMenuItem, TriggerMenuList, type TriggerDefinition, type TriggerMenuDataItem } from '@ui-sdk/react/trigger-menu'
 import { Clock, CloudOff, FileText, ListTodo, Paperclip, Tag, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { ScheduleTiming } from '@vercel/board'
+import { BoardError, type ListedActor, type ScheduleTiming } from '@vercel/board'
+import { mentionActors, refreshMentionChoice } from './board.ts'
 import { toast } from './chrome.ts'
+import { mentionAccount, mentionChoices, mentionQuery, mentionText } from './mention-completion.ts'
 import { withPicked } from './mentions.ts'
 import { Avatar } from './message.tsx'
 import { mentionRank, profilesOf, type Mentionable, type State } from './store.ts'
@@ -17,7 +19,6 @@ const FILE_BYTES_MAX = 100 * 1024 * 1024
 // Just Chat's composer: one outlined box, the textarea, a quiet toolbar.
 // Enter sends, Shift+Enter breaks a line, ⌘B / ⌘I / ⌘E format, lists continue,
 // ↑ in an empty box edits your last message, and every place keeps its draft.
-// An `@` lists who it can mention, at the caret: the arrows pick one, and Enter or Tab writes their handle.
 
 /** What a handle is made of: letters, digits, and `.`, `_`, `-`, with a `/` before a profile's name. */
 const HANDLE_CHARS = /[\p{L}\p{N}._/-]/u
@@ -72,6 +73,7 @@ export function Composer(props: {
   known: KnownLabels
   /** Who an `@` offers to mention. */
   people: Mentionable[]
+  participants?: readonly string[]
   channels?: string[]
   /** The channel it starts on, where it picks one. */
   channel?: string
@@ -101,19 +103,53 @@ export function Composer(props: {
   const [files, setFiles] = useState<File[]>([])
   const area = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
-  // Who an `@` lists, as the list takes them: found by handle and by name, and written as `@handle`.
+  const directory = useRef<ListedActor[]>([])
+  const scope = useRef(props.scope)
+  scope.current = props.scope
+  const participants = useRef(props.participants)
+  participants.current = props.participants
   const people = useMemo(() => new Map(props.people.map((who) => [who.id, who])), [props.people])
   const mention = useMemo(
     (): TriggerDefinition[] => [
       {
         char: '@',
         pattern: HANDLE_CHARS,
-        items: props.people.map((who) => ({ value: who.id, label: who.handle })),
-        filter: (item, typed) => mentionRank(people.get(item.value) ?? { handle: item.label ?? '', name: '' }, typed),
+        items: async (typed, { signal }) => {
+          const el = area.current
+          if (!el || !mentionQuery(el.value, el.selectionStart, el.selectionEnd)) return []
+          const actors = await mentionActors().catch((error: unknown) => {
+            if (error instanceof BoardError && error.code === 'not_found') return null
+            throw error
+          })
+          if (signal.aborted) return []
+          directory.current = actors ? mentionChoices(actors, typed.toLowerCase(), participants.current ?? []) : []
+          const choices = actors ? directory.current : props.people.filter((who) => mentionRank(who, typed))
+          return choices.map((who) => ({ value: who.id, label: who.handle }))
+        },
       },
     ],
-    [props.people, people],
+    [props.people],
   )
+  async function pick(actor: ListedActor) {
+    const el = area.current
+    if (!el) return
+    const text = el.value
+    const start = el.selectionStart
+    const query = mentionQuery(text, start, el.selectionEnd)
+    if (!query) return
+    try {
+      const { choice } = await refreshMentionChoice(actor, query, props.participants ?? [])
+      if (scope.current !== props.scope || area.current !== el || el.value !== text || el.selectionStart !== start || el.selectionEnd !== start) return
+      if (!choice) return toast('The account changed. Pick it again.')
+      const token = mentionText(text, query.end, choice.id)
+      if (text.length - (query.end - query.start) + token.length > el.maxLength) return
+      const caret = query.start + token.length
+      insert(el, query.start, query.end, token, [caret, caret])
+      change(el.value)
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Could not refresh the actor directory')
+    }
+  }
   const listing = useRef(false)
   // Who each handle picked from the list is, by the handle lowercased: what's sent names that actor, whoever else has the handle.
   const picked = useRef<Record<string, string>>({})
@@ -294,7 +330,12 @@ export function Composer(props: {
           onOpenChange={(open) => {
             listing.current = open
           }}
-          onSelect={(id) => {
+          onSelect={(id, details) => {
+            const actor = directory.current.find((entry) => entry.id === id)
+            if (actor) {
+              details.preventDefault()
+              return void pick(actor)
+            }
             const who = people.get(id)
             if (who) picked.current[who.handle.toLowerCase()] = who.id
           }}
@@ -320,12 +361,14 @@ export function Composer(props: {
               <TriggerMenuList>
                 {(list) =>
                   (list.items as TriggerMenuDataItem[]).map((item) => {
-                    const who = people.get(item.value)
+                    const actor = directory.current.find((entry) => entry.id === item.value)
+                    const account = actor && mentionAccount(actor, directory.current)
+                    const who = actor ?? people.get(item.value)
                     return who ? (
                       <TriggerMenuItem key={who.id} className="item" value={who.id} label={who.handle}>
                         <Avatar name={who.name} url={who.avatar} size={18} />
                         <span className="name">{who.name}</span>
-                        <span className="hint">@{who.handle}</span>
+                        <span className="hint">@{who.handle}{account && ` · ${account}`}</span>
                       </TriggerMenuItem>
                     ) : null
                   })
