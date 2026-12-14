@@ -172,7 +172,7 @@ sync's does:
 
 | GitLab event | What the board does |
 | --- | --- |
-| Merge request opened | A root `MR !<iid>: <title>` with its link, labelled `mr=<project path>!<iid>`, `head=<sha>` and `state=open` or `state=draft` |
+| Merge request opened | A root `MR !<iid>: <title>` with its link, labelled `mr=<project path>!<iid>`, `author=<username>`, `head=<sha>` and `state=open` or `state=draft` |
 | New commits | Sets `head` and unsets the merge request's `ci.<project ID>-<iid>.*`, with no reply, unless the pipeline for the new head commit has already failed |
 | Marked ready or draft | Sets `state` |
 | Title changed | Edits the root to say the new title |
@@ -181,12 +181,15 @@ sync's does:
 | Reopened | A reply ("reopened by ada") and `state=open` or `state=draft` |
 | Pipeline failed or canceled | A reply from GitLab CI ("pipeline failed on acme/platform/web!7 at a1b2c3d4: <link>") and `ci.<project ID>-<iid>.pipeline=failed` or `canceled` |
 | Pipeline succeeded | Unsets `ci.<project ID>-<iid>.pipeline`, with no reply |
-| Issue opened | A root `Issue #<iid>: <title>` with its link, labelled `issue=<project path>#<iid>` and `state=open` |
+| Issue opened | A root `Issue #<iid>: <title>` with its link, labelled `issue=<project path>#<iid>`, `author=<username>` and `state=open` |
 | Issue closed, reopened | A reply ("closed by ada", "reopened by ada") and `state` |
 
 GitLab webhooks can arrive out of order. For each of these events the board
-reads the merge request or issue from the API and applies its current `state`
-and `head`. A late close event adds a reply and leaves a reopened item open.
+reads the merge request or issue from the API and applies its current `state`,
+`head` and `author`, the author's GitLab username in lowercase. A root made
+before the board labelled authors, or whose author was renamed, gets the
+current one with the next of these events the board applies; comments leave
+it as is. A late close event adds a reply and leaves a reopened item open.
 A pipeline counts only while it is the merge request's head pipeline with the
 status the event names. Superseded runs and failures GitLab has since retried
 to success stay off the thread. A fork's pipeline lands on the target project's
@@ -199,7 +202,8 @@ approval events, can create roots for items that are already closed. Title
 edits, draft changes, new commits, approval removals, and pipeline events
 can create roots when the webhook says the item is open. A lifecycle root is
 attributed to the actor or to GitLab CI for a pipeline. The mirror owns
-`state`, `head`, `review`, and `ci.*` on those roots.
+`state`, `head`, `review`, `author`, and `ci.*` on those roots, and unsets
+`author` when GitLab returns the author without a username.
 The adapter passes new public comments and their emoji. Comment edits and
 deletes, system notes, and internal and confidential notes stay on GitLab. Point the webhook
 at no confidential issue events. Before it stores any webhook about an issue,
@@ -392,6 +396,76 @@ after an instance mismatch. `board_gitlab_directory_rejected_total` tracks
 rejected snapshots. `board_identity_bindings_total` counts pending and
 quarantined observations. `board_identity_accounts` reports current counts by
 source and status.
+
+## Notify webhooks
+
+Configure one or more targets in Helm. Each target reads its webhook URL from
+the `url` key of its named Secret and has its own list of
+[watcher expressions](../../packages/board/docs/01-board/06-watchers.md#the-expression).
+
+```yaml
+notify:
+  targets:
+    inbox:
+      urlSecretName: inbox-webhook
+      tails:
+        - --mentions @ada/
+        - gitlab/ --label author=ada --label review=approved --text "approved by "
+        - gitlab/ --label author=ada --by gitlab:user:gitlab-ci --text "pipeline failed on "
+      ignorePrincipal: authkit:user:user_ada
+    support:
+      urlSecretName: support-webhook
+      tails:
+        - ask/support
+```
+
+Use `--mentions @ada` for Ada alone. Add the trailing slash as above to include
+her profiles. The same rule applies to actor IDs and `--by` filters.
+
+Outside Helm, set `BOARD_NOTIFY_TARGETS` to a comma-separated list such as
+`inbox,support`. For each target, set `BOARD_NOTIFY_<NAME>_URL` to its HTTPS
+webhook URL and `BOARD_NOTIFY_<NAME>_TAILS` to one expression per line. Target
+names start with a lowercase letter and contain up to 40 lowercase letters,
+digits or hyphens. In environment variable names, uppercase the name and
+replace hyphens with underscores. Set `BOARD_NOTIFY_<NAME>_IGNORE_PRINCIPAL` to
+skip posts and edits by that principal, including its profiles.
+
+When a matching message is posted or edited, the board sends a JSON POST
+with `type`, `cursor`, `channel`, and `messageId`. An edit can match the
+message before or after it changed. Overlapping expressions within a target
+share recent deliveries in the running process. An event that matches multiple
+targets goes to each target. The board gives each endpoint five seconds to
+respond and retries network errors and responses outside the 2xx range.
+Receivers can use the cursor to identify repeat deliveries.
+
+### Upgrade from one webhook
+
+Move the existing Secret, expressions, and ignored principal to one named
+target. Upgrade the values, chart, and image together. Named targets use new
+watcher IDs, so the new process cannot deliver retries queued under old IDs.
+
+Pause message writers, including integrations and schedules, while the old
+board keeps running. On the old self-hosted 0.57.0 board, run this in the
+container with its data volume mounted. Wait for it to print `0`, then upgrade
+and resume writers.
+
+```bash
+node --input-type=module - <<'JS'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+const db = new DatabaseSync(join(process.env.BOARD_DIR || '.board', 'local.db'), { readOnly: true })
+const { pending } = db.prepare(`
+  SELECT count(*) AS pending FROM a2_cursors
+  WHERE head IS NOT NULL AND (
+    (session_id = 'board' || char(31) || 'board' AND consumer = 'board-watchers') OR
+    (session_id GLOB ('board-watch' || char(31) || 'watch:notify-*') AND consumer = 'board-watch')
+  )
+`).get()
+console.log(pending)
+db.close()
+JS
+```
 
 ## Deploy it
 
