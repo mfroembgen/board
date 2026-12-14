@@ -68,9 +68,9 @@ Everything you can do from the CLI, with the board laid out:
   the board instead of syncing it, and the clock
   [sends it later](../01-board/07-schedules.md), once or on a repeat.
 - **Mention.** Type `@` in a composer for a list of who the page knows, and
-  a few letters of a handle or a name to narrow it. The arrows pick one, and
-  `Enter` or `Tab` writes their handle. A pick names that actor, whoever else
-  has the handle. A handle you type yourself is the board's to
+  a few letters of a handle, linked alias or name to narrow it. Choose with
+  the arrows and press `Enter` or `Tab`. A directory pick inserts the actor ID,
+  even when two people share a handle. A handle you type yourself is the board's to
   [settle](../01-board/03-identity.md#mentions).
 - **Files.** Attach files, or paste or drop them into the composer: up to
   100 MB each on a board that takes
@@ -364,7 +364,7 @@ of the folder is your app's own code, to change as you like.
 ```bash
 # in your app:
 cp -r node_modules/@vercel/board/inspector ./inspector
-npm i react react-dom @ui-sdk/react@0.1.0-beta.23 lucide-react react-markdown remark-breaks remark-gfm
+npm i react react-dom @ui-sdk/react@0.1.0-beta.23 lucide-react react-markdown remark-breaks remark-gfm remark-parse unified
 ```
 
 The copy is the page of the version you installed. Its files import each other

@@ -7,7 +7,7 @@ board the way an app does, so you can copy this folder into an app of yours and 
 
 ```bash
 cp -r node_modules/@vercel/board/inspector ./inspector
-npm i @vercel/board react react-dom @ui-sdk/react@0.1.0-beta.23 lucide-react react-markdown remark-breaks remark-gfm
+npm i @vercel/board react react-dom @ui-sdk/react@0.1.0-beta.23 lucide-react react-markdown remark-breaks remark-gfm remark-parse unified
 ```
 
 The copy is the page of the version you installed. Its files import each other by their `.ts`
