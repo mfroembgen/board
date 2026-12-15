@@ -10,8 +10,9 @@ import { createTrust } from './trust.ts'
 import { createRenames, StaleAccess } from './renames.ts'
 import { createSchemas } from './schemas.ts'
 import type { ExternalAuthor, Link, Origin } from '../contract/external.ts'
+import { own } from '../contract/own.ts'
 import { actorsReducer } from '../contract/reducers.ts'
-import { type Actor, type ActorsState, type ExternalCopy, type Message } from '../contract/folds.ts'
+import { type Actor, type ActorsState, type ChannelsState, type ExternalCopy, type Message } from '../contract/folds.ts'
 import { actorAbove, importedHandle, isProfileName, shownName, userIdOf } from '../contract/profiles.ts'
 import { extractMentions, isEmail, replaceMentions } from '../contract/mentions.ts'
 import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX, IMPORT_BYTES_MAX, MESSAGE_TEXT_MAX, platformAvatar, RemoteWatcherId, type Labels } from '../contract/schemas.ts'
@@ -36,7 +37,7 @@ import { compileWatcher, createWatchers, ID, registrantSession } from './watch.t
 import { ack, pull, pullInbox, type QueueSession } from './registered.ts'
 import { createRegistry, storedPrincipal, type SyncEntrySpec } from './registry.ts'
 import { METHODS } from './routing.ts'
-import { authorizeMessage, authorizeOwn, authorizePost, blindText, CONDITIONAL_TRIES, trusted, writeAttach, writeChannel, writeDelete, writeEdit, writeLabels, writeLinks, writePost, writeReaction, writeRename, writeRoots, landedBatch, deploymentIdentity, landedFor, type Identity, type WriteContext } from './writes.ts'
+import { authorizeMessage, authorizeOwn, authorizePost, blindText, CONDITIONAL_TRIES, trusted, writeAttach, writeChannel, writeDescription, writeDelete, writeEdit, writeLabels, writeLinks, writePost, writeReaction, writeRename, writeRoots, landedBatch, deploymentIdentity, landedFor, type Identity, type WriteContext } from './writes.ts'
 import { SYNC_ACTOR, type WriteOrigin } from './origin.ts'
 import { derivedId, isKeyIdOf } from '../client/ids.ts'
 import { DroppedError, MIDDLEWARE_ACTOR } from './middleware.ts'
@@ -401,10 +402,16 @@ function build(options: A2Options, binding: BoardBinding) {
    * first post in a channel newer than the list would be in neither the page
    * nor the feed after it.
    */
-  async function readable(filter: MessageFilter, access: Access): Promise<{ filter: MessageFilter; through: number }> {
+  async function readable(filter: MessageFilter, access: Access): Promise<{ filter: MessageFilter; through: number; channels?: ChannelsState }> {
     if (access.readsAll) return { filter, through: Number.POSITIVE_INFINITY }
     const { state, index } = await reads.channels()
-    return { filter: readableFilter(filter, Object.keys(state.byPath), access), through: index }
+    return { filter: readableFilter(filter, Object.keys(state.byPath), access), through: index, channels: state }
+  }
+
+  async function descriptionOf(path: string | undefined, access: Access, channels?: ChannelsState) {
+    if (!path || path.endsWith('/') || !access.readable(path)) return
+    const state = channels ?? (await reads.channels()).state
+    return own(state.byPath, path)?.description
   }
 
   /** Who `access` sees, as last worked out, and where the tables stood then: asked again there, it's the same answer. */
@@ -652,6 +659,9 @@ function build(options: A2Options, binding: BoardBinding) {
     async createChannel(caller, { path }) {
       return writeChannel(writes, { identity: await identityOf(caller), path })
     },
+    async describeChannel(caller, { path, text }) {
+      return writeDescription(writes, await identityOf(caller), path, text)
+    },
     async renameChannel(caller, { from, to }) {
       return writeRename(writes, { identity: await identityOf(caller), from, to })
     },
@@ -659,31 +669,34 @@ function build(options: A2Options, binding: BoardBinding) {
     async channelMessages(caller, query) {
       const { principal } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
-      const { filter, through } = await readable({ channel: { path: query.channel, subtree: false } }, principal.access)
+      const { filter, through, channels } = await readable({ channel: { path: query.channel, subtree: false } }, principal.access)
       const limit = query.limit ?? 50
       const { messages, position } = await reads.messages(filter, {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         limit,
       })
+      const description = await descriptionOf(query.channel, principal.access, channels)
       const reader = { ...await reads.reader(principal.access, messages), ...await identitiesFor(caller, principal.access) }
       // A page after a cursor that its limit cut short stops at its last message, so reading on from its cursor
       // reaches the rest; any other has all there is, up to where the board is now.
       const stopped = query.after !== undefined && messages.length === limit ? messages.at(-1)!.id : position
-      return { messages: messages.map((m) => view(m, actors, reader)), cursor: ref(Math.min(stopped, through)) }
+      return { messages: messages.map((m) => view(m, actors, reader)), cursor: ref(Math.min(stopped, through)), ...(description && { description }) }
     },
     async threads(caller, query) {
       const { principal, actor } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
       const { access } = principal
       const identity = await identitiesFor(caller, access)
-      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, ...identity }), access)
+      const { filter, through, channels } = await readable(toMessageFilter(query, { me: actor, actors, access, ...identity }), access)
       const { threads, position, older } = await reads.threads(filter, {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         ...(query.before !== undefined ? { before: olderAt(query.before) } : {}),
         limit: query.limit ?? 50,
       })
+      const description = await descriptionOf(query.channel, access, channels)
       const reader = { ...await reads.reader(access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), ...identity }
       return {
+        ...(description && { description }),
         threads: threads.map((t) => ({ message: view(t.root, actors, reader), replies: t.replies, last: t.last && view(t.last, actors, reader) })),
         cursor: ref(Math.min(position, through)),
         ...(older !== undefined ? { older: older && olderRef(older) } : {}),

@@ -53,9 +53,11 @@ export type SelfCaller = {
 export type Caller = VerifiedCaller | SelfCaller
 
 /** One method per protocol route: the caller, the parsed input, and the request's signal. */
-export type ProtocolMethods = {
+type Methods = {
   [M in keyof Protocol]: (caller: Caller, input: Protocol[M]['input'], signal: AbortSignal) => Promise<Protocol[M]['output']>
 }
+
+export type ProtocolMethods = Omit<Methods, 'describeChannel'> & { describeChannel?: Methods['describeChannel'] }
 
 /** A route of a backend's own, beside the protocol: http()'s wake-ups. */
 export type BackendRoute = {

@@ -96,6 +96,11 @@ const WALK: Record<RouteName, Walk> = {
     { method: 'POST', path: '/channels/rename', body: { from: 'open', to: 'secret' }, status: 403 },
     { method: 'POST', path: '/channels/rename', body: { from: 'open', to: 'secret/never-posted' }, status: 403 },
   ],
+  describeChannel: () => [
+    { method: 'POST', path: '/channels/describe', body: { path: 'secret', text: null }, status: 403 },
+    { method: 'POST', path: '/channels/describe', body: { path: 'secret/never-posted', text: 'new' }, status: 403 },
+    { method: 'POST', path: '/channels/describe', body: { path: 'open', text: 'new' }, status: 403 },
+  ],
   actors: () => [
     { method: 'GET', path: '/actors', status: 200, check: (body) => expect(body.actors.map((a: any) => a.handle)).not.toContain('keeper') },
   ],

@@ -7,6 +7,7 @@ import {
   ATTACHMENTS_PER_MESSAGE_MAX,
   SeenActorKind,
   Author,
+  ChannelDescription,
   ChannelPath,
   Emoji,
   ActorHandle,
@@ -86,6 +87,7 @@ export const boardEvents = {
      * this is only for one that's empty. It names no message, so it carries no `id`.
      */
     'channel.created': z.object({ channel: ChannelPath, by: Author }),
+    'channel.described': z.object({ channel: ChannelPath, text: ChannelDescription.nullable(), by: Author }),
     /**
      * A channel's path changed. Everything in it is in `to` from here on: a message's channel is
      * the channel it was posted in, by whatever path that channel has now. `from` is free again.

@@ -63,6 +63,28 @@ describe('creating a channel', () => {
   })
 })
 
+it('keeps a description and its verified author with the readable channel across a rename', async () => {
+  const board = testBoard()
+  const owner = caller(board.fetch, await personToken())
+  await board.createGrant({ principals: [{ kind: 'github', repository: 'acme/web' }], can: { questions: ['read'] } })
+  const reader = caller(board.fetch, await workflowToken())
+  const path = 'questions'
+  const text = 'General questions'
+  await owner('POST', '/channels', { path })
+  expect((await owner('POST', '/channels/describe', { path, text, by: 'someone' })).status).toBe(400)
+  expect((await owner('POST', '/channels/describe', { path, text })).status).toBe(200)
+  const description = { text, by: { actor: 'vercel:user:u_julian', principal: 'vercel:user:u_julian', profile: null } }
+  expect((await reader('GET', '/threads?channel=questions')).body).toMatchObject({ description, threads: [] })
+  expect((await owner('POST', '/channels/rename', { from: path, to: 'help' })).status).toBe(200)
+  await owner('POST', '/messages', { channel: path, text: 'First post' })
+  expect((await reader('GET', '/channels')).body.channels).toEqual([{ path: 'help', description, lastIndex: 0, messages: 0, threads: 0 }])
+  expect((await owner('GET', '/threads?channel=questions')).body).not.toHaveProperty('description')
+  expect((await owner('POST', '/channels/describe', { path, text: 'Another purpose' })).status).toBe(200)
+  for (const route of ['/threads', '/messages']) expect((await reader('GET', `${route}?channel=questions`)).body).not.toHaveProperty('description')
+  expect((await owner('POST', '/channels/describe', { path: 'help', text: null })).status).toBe(200)
+  expect((await reader('GET', '/threads?channel=help')).body).not.toHaveProperty('description')
+})
+
 describe('renaming a channel', () => {
   /** A board with one thread and a reply in `ada/notes`, and an empty channel at `ops`. */
   async function seeded() {

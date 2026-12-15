@@ -26,6 +26,7 @@ export function listing(client: ListingClient, get: () => store.State, set: (nex
 
   /** The channel's first page of threads, or on a board from before `older`, its latest messages. */
   async function load(channel: string) {
+    const description = get().channels[channel]?.description
     set((s) => store.listing(s, channel))
     const observedAt = beginRead()
     const page = await client.threads({ channel, limit }).catch((error: unknown) => {
@@ -36,7 +37,11 @@ export function listing(client: ListingClient, get: () => store.State, set: (nex
       set((s) => store.unpaged(s, channel))
       return messages(channel)
     }
-    set((s) => store.mergeThreads(s, channel, page, 'first', observedAt))
+    set((s) => {
+      // Scoped readers don't get description events. A newer description wins, a new post only changes counts.
+      const current = s.channels[channel]?.description === description ? store.described(s, channel, page.description) : s
+      return store.mergeThreads(current, channel, page, 'first', observedAt)
+    })
   }
 
   /** The next older page, from where the last one said it starts. Whether there's more. */

@@ -367,6 +367,15 @@ function renamed(state: State, from: string, to: string): State {
   return { ...state, channels, listings, messages }
 }
 
+export function described(state: State, channel: string, description: ChannelView['description']): State {
+  const known = state.channels[channel]
+  if (!known || known.description === description) return state
+  const updated = { ...known }
+  if (description) updated.description = description
+  else delete updated.description
+  return { ...state, channels: { ...state.channels, [channel]: updated } }
+}
+
 /** Folds one live event in: the message it concerns, channel counts, listed threads, and actor details. */
 export function applyEvent(state: State, event: BoardEventView, observedAt = 0): State {
   let next = event.message ? merge(state, [event.message], observedAt) : state
@@ -391,6 +400,7 @@ export function applyEvent(state: State, event: BoardEventView, observedAt = 0):
         channels: {
           ...next.channels,
           [channel]: {
+            ...known,
             path: channel,
             lastIndex: event.message.version,
             messages: (known?.messages ?? 0) + 1,
@@ -403,6 +413,10 @@ export function applyEvent(state: State, event: BoardEventView, observedAt = 0):
   if (event.type === 'channel.created' && !next.channels[event.payload.channel]) {
     const { channel } = event.payload
     next = { ...next, channels: { ...next.channels, [channel]: { path: channel, lastIndex: 0, messages: 0, threads: 0 } } }
+  }
+  if (event.type === 'channel.described') {
+    const { channel, text, by } = event.payload
+    next = described(next, channel, text === null ? undefined : { text, by })
   }
   // A channel under another path, with what's loaded of it: its messages say the new one, at the version each had.
   if (event.type === 'channel.renamed') next = renamed(next, event.payload.from, event.payload.to)

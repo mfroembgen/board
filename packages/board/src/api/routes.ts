@@ -4,6 +4,7 @@ import {
   AttachmentId,
   ATTACHMENTS_PER_MESSAGE_MAX,
   CHANNEL_PATTERN_MAX,
+  ChannelDescription,
   ChannelPath,
   DIRECT_UPLOAD_BYTES_MAX,
   Emoji,
@@ -898,6 +899,7 @@ export const ReactBody = z.object({ emoji: Emoji, remove: z.boolean().optional()
  * is told, never handed an open one.
  */
 export const CreateChannelBody = z.strictObject({ path: ChannelPath })
+export const DescribeChannelBody = z.strictObject({ path: ChannelPath, text: ChannelDescription.nullable() })
 /** A channel and the path it goes to. Both are in the body: a path holds slashes, so it's never part of a route's. */
 export const RenameChannelBody = z.strictObject({ from: ChannelPath, to: ChannelPath })
 /** At most this many labels in a label write's `if`. */
@@ -1304,7 +1306,7 @@ export type ChannelsPage = { channels: ChannelView[]; cursor: string; next: stri
 export type ListedActor = Omit<Actor, 'host'> & { canonicalId?: string; aliases?: string[] }
 /** A page of actors, by handle. `next` reads the page after it, as `after`: null when this is the last. `cursor` is where the board is now. */
 export type ActorsPage = { actors: ListedActor[]; cursor: string; next: string | null }
-export type MessagesPage = { messages: MessageView[]; cursor: string }
+export type MessagesPage = { messages: MessageView[]; cursor: string; description?: Channel['description'] }
 /**
  * Where a message's thread is synced: each target, the platform thread it is there, and this
  * message's copy, with the platform's link to it when the sync that knows the platform runs here.
@@ -1335,6 +1337,7 @@ export type ThreadView = {
 /** A thread at a glance: its root, how many replies it has, and the latest one (null when none). Deleted replies don't count. */
 export type ThreadSummaryView = { message: MessageView; replies: number; last: MessageView | null }
 export type ThreadsPage = {
+  description?: Channel['description']
   threads: ThreadSummaryView[]
   cursor: string
   /**
@@ -1511,6 +1514,7 @@ export const routes = {
   channels: { method: 'GET', path: '/channels', query: ChannelsQuery },
   /** Makes a channel before anything posts to it: needs `read` and `post` there. One that's there already is left as it is. */
   createChannel: { method: 'POST', path: '/channels', body: CreateChannelBody },
+  describeChannel: { method: 'POST', path: '/channels/describe', body: DescribeChannelBody },
   /**
    * Gives a channel another path, with everything in it: needs `manage` where it is and where it goes. It keeps
    * its access: the lines of its grants that decided it are written at its new path, or it's 409 `channel_granted`.
