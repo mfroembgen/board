@@ -14,7 +14,10 @@ import type { BoardSession } from './a2.ts'
 import type { Identity } from './backend.ts'
 import { badRequest, notFound } from './errors.ts'
 import { indexOf, ref, view, wasRenamed } from './feed.ts'
+import type { IdentityEvidence } from './identities.ts'
 import type { BoardReads } from './reads.ts'
+
+type InboxViewer = Identity & { evidenceFor: (access: Access) => Promise<IdentityEvidence> }
 
 /** How many messages an item keeps as unread: one with more says this many. */
 const UNREAD_MAX = 1000
@@ -311,7 +314,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
    * The caller with its access as the board has it now, narrowed as this request is: a wait is
    * shown by what it may read when it looks, not when it began. Null once it may do nothing.
    */
-  async function current(identity: Identity): Promise<Identity | null> {
+  async function current(identity: InboxViewer): Promise<InboxViewer | null> {
     const { id, kind, handle, facts, scope } = identity.principal
     const access = await board().accessNow({ id, kind, handle, ...(facts ? { facts } : {}), ...(scope !== undefined ? { scope } : {}) })
     return access === null ? null : { ...identity, principal: { ...identity.principal, access } }
@@ -567,13 +570,14 @@ export function createInbox(options: { store?: A2Store | undefined }) {
 
   /** Who the board knows of now: who wrote a message is shown by it. */
   const actorsNow = async () => (await board().session.state(actorsReducer)).state
+  type Preview = { actors?: Awaited<ReturnType<typeof actorsNow>>; evidence?: IdentityEvidence }
 
   /**
    * An item as answered, with its thread's first message and its newest. `known` is who the board
    * knew of when the read began: a page reads it once for all of its items, and again only for an
    * item whose message someone it hadn't met wrote since.
    */
-  async function shown(identity: Identity, item: Item, known: { actors?: Awaited<ReturnType<typeof actorsNow>> } = {}): Promise<{ view: InboxItemView; root: Message } | null> {
+  async function shown(identity: InboxViewer, item: Item, known: Preview = {}): Promise<{ view: InboxItemView; root: Message } | null> {
     const { reads } = board()
     // What arrived is on the board, and the tables may be a moment behind it.
     await reads.ensure(Math.max(item.unread.at(-1) ?? item.message ?? item.thread, item.task?.at ?? 0))
@@ -585,7 +589,9 @@ export function createInbox(options: { store?: A2Store | undefined }) {
     if (!last) return null
     if (!known.actors || [summary.root, last].some((message) => !own(known.actors!.byId, message.by.actor))) known.actors = await actorsNow()
     const actors = known.actors
-    const reader = await reads.reader(identity.principal.access, [summary.root, last])
+    const { access } = identity.principal
+    known.evidence ??= await identity.evidenceFor(access)
+    const reader = { ...await reads.reader(access, [summary.root, last]), ...known.evidence }
     return {
       root: summary.root,
       view: {
@@ -623,7 +629,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
   const notInInbox = (id: string) => notFound(`#${id} isn't in your inbox`, 'not_in_inbox')
 
   /** The caller's item `message` names, as it is after what was just appended. */
-  async function after(identity: Identity, message: Message, id: string): Promise<InboxItemView> {
+  async function after(identity: InboxViewer, message: Message, id: string): Promise<InboxItemView> {
     const item = await itemOf(identity, message)
     const found = item ? await shown(identity, item) : null
     if (!found) throw notInInbox(id)
@@ -637,7 +643,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
    * reader did to it afterwards: whoever waits for what's new hears of it though its reader marked
    * the item since, and from the cursor of any event before it too.
    */
-  async function changes(identity: Identity, from: number): Promise<{ events: InboxEventView[]; cursor: number; full: boolean }> {
+  async function changes(identity: InboxViewer, from: number): Promise<{ events: InboxEventView[]; cursor: number; full: boolean }> {
     const session = sessionOf(identity.actor.id)
     const backlog = (await session.history({ gte: from + 1, lte: from + PAGE })) as ReaderEvent[]
     const cursor = backlog.at(-1)?.index ?? from
@@ -680,7 +686,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
       bound = binding
     },
 
-    async items(identity: Identity, query: Protocol['inboxItems']['input'], signal: AbortSignal): Promise<Protocol['inboxItems']['output']> {
+    async items(identity: InboxViewer, query: Protocol['inboxItems']['input'], signal: AbortSignal): Promise<Protocol['inboxItems']['output']> {
       await takeIn(identity, signal)
       await wake(identity)
       const { state, index } = await stateOf(identity)
@@ -719,7 +725,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
       return { items, cursor: ref(index), older, unread }
     },
 
-    async events(identity: Identity, query: Protocol['inboxEvents']['input'], signal: AbortSignal): Promise<Protocol['inboxEvents']['output']> {
+    async events(identity: InboxViewer, query: Protocol['inboxEvents']['input'], signal: AbortSignal): Promise<Protocol['inboxEvents']['output']> {
       await takeIn(identity, signal)
       await wake(identity)
       const session = sessionOf(identity.actor.id)
@@ -778,7 +784,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
       }
     },
 
-    async add(identity: Identity, { id }: Protocol['addInboxItem']['input'], signal: AbortSignal): Promise<Protocol['addInboxItem']['output']> {
+    async add(identity: InboxViewer, { id }: Protocol['addInboxItem']['input'], signal: AbortSignal): Promise<Protocol['addInboxItem']['output']> {
       const { reads } = board()
       await takeIn(identity, signal)
       const found = await readable(identity, id, signal)
@@ -805,7 +811,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
       return { removed: true }
     },
 
-    async mark(identity: Identity, { id, unread }: Protocol['markInboxItem']['input'], signal: AbortSignal): Promise<Protocol['markInboxItem']['output']> {
+    async mark(identity: InboxViewer, { id, unread }: Protocol['markInboxItem']['input'], signal: AbortSignal): Promise<Protocol['markInboxItem']['output']> {
       const { reads } = board()
       // Where the board is before this takes it in: what's read is what was there by then, and nothing written since.
       const { end } = await head()
@@ -827,7 +833,7 @@ export function createInbox(options: { store?: A2Store | undefined }) {
       return { item: await after(identity, found, id) }
     },
 
-    async snooze(identity: Identity, { id, until }: Protocol['snoozeInboxItem']['input'], signal: AbortSignal): Promise<Protocol['snoozeInboxItem']['output']> {
+    async snooze(identity: InboxViewer, { id, until }: Protocol['snoozeInboxItem']['input'], signal: AbortSignal): Promise<Protocol['snoozeInboxItem']['output']> {
       await takeIn(identity, signal)
       const found = await readable(identity, id, signal)
       const item = await itemOf(identity, found)

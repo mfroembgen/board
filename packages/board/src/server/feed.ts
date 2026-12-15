@@ -1,3 +1,4 @@
+import { displayActor, type IdentityEvidence, type IdentitySnapshot } from './identities.ts'
 import { carried } from './carried.ts'
 import type { z } from 'zod'
 import type { ActorView, Filters, LinkView, MessageView, BoardEventView, TaskView } from '../api/routes.ts'
@@ -10,7 +11,7 @@ import { assignedBy, foldActors, foldMessages, iso, needsBy, type Actor, type Ac
 import { blocksIn } from '../contract/blocks.ts'
 import { authorView, type Author } from '../contract/schemas.ts'
 import { actorParts, leads, nameOrUnder, underPrefix, type Via } from '../contract/profiles.ts'
-import { mentionsIn, mentionTerm, meTerms } from '../contract/mentions.ts'
+import { mentionsIn, mentionTerm, meTerms, type MentionMatch } from '../contract/mentions.ts'
 import { own } from '../contract/own.ts'
 import { concernedMessageId } from '../store/project.ts'
 import type { MessageFilter } from '../store/types.ts'
@@ -25,11 +26,11 @@ const HIDDEN = new Set(['actor.seen', 'message.synced', 'message.files_synced', 
 /** Whether the board checked who an actor is, as people see them, at their last write (`actor.seen`'s `verified`). */
 export const verifiedRecord = (actor: Pick<Actor, 'verified'>): boolean => actor.verified === true
 
-export function actorView(actors: ActorsState, id: string): ActorView | null {
+export function actorView(actors: ActorsState, id: string, identities?: IdentitySnapshot): ActorView | null {
   const author = own(actors.byId, id)
   if (!author) return null
   const via = viaOfRecord(author)
-  return {
+  return displayActor({
     kind: author.kind,
     handle: author.handle,
     name: author.name,
@@ -38,7 +39,7 @@ export function actorView(actors: ActorsState, id: string): ActorView | null {
     ...(author.platform ? { platform: author.platform } : {}),
     ...(author.person ? { person: author.person } : {}),
     ...(verifiedRecord(author) ? { verified: true as const } : {}),
-  }
+  }, id, identities)
 }
 
 /**
@@ -56,7 +57,7 @@ export function viaOfRecord(actor: Pick<Actor, 'id' | 'handle' | 'via'>): Via | 
  * can't read shows nothing of it. `channelOf` says where a linked message is,
  * for a reader that can't read every channel.
  */
-export type Reader = { access: Access; channelOf: (message: number) => string | undefined }
+export type Reader = IdentityEvidence & { access: Access; channelOf: (message: number) => string | undefined }
 
 /** The board's own code, which reads every channel: it needs no messages to say so. */
 export const OWN_CODE: Reader = { access: FULL_ACCESS, channelOf: () => undefined }
@@ -152,7 +153,8 @@ export function view(message: Message, actors: ActorsState, reader: Reader): Mes
     reactions: Object.fromEntries(
       Object.entries(message.reactions).map(([emoji, ids]) => [emoji, [...ids]]),
     ),
-    author: actorView(actors, message.by.actor),
+    author: actorView(actors, message.by.actor, reader.identities),
+    ...(reader.identityAsOf === undefined ? {} : { identityAsOf: reader.identityAsOf }),
     // Written on the board, so checked when it was: what a sync brought in, a whole message or an
     // edit of one, is a platform's text.
     blocks: message.from === null && !platformText ? blocksIn(message.text) : [],
@@ -187,17 +189,116 @@ export function whoIs(value: string, actors: ActorsState): Who {
   return whoOf(actorSet(name, actors), under)
 }
 
-/**
- * Who a `--by` value names. `me` is the caller's own actor and nobody else, as on Vercel's board.
- * It needs no record of them, so it holds for someone who has yet to post. Anyone else is `whoIs`.
- */
-function authorOf(value: string, context: { me: Me | null; actors: ActorsState }): Who {
-  if (value === 'me' && context.me) return whoOf(new Set([context.me.id]), false)
-  return whoIs(value, context.actors)
+function authorOf(value: string, context: IdentityFilter): Who {
+  const me = value === 'me' ? context.me : null
+  const { name, under } = nameOrUnder(value)
+  const ids = me ? new Set([me.id]) : matchingActors(name, context)
+  const who = whoOf(ids, under)
+  for (const id of ids) {
+    const person = context.identities?.person(id)
+    if (person?.actor.id === id) for (const account of person.accounts) who.actors.add(account.id)
+  }
+  return who
 }
 
 /** The caller, as `--mentions me` names them: their actor ID and handle. */
 export type Me = { id: string; handle: string }
+
+export type IdentityFilter = IdentityEvidence & {
+  me: Me | null
+  actors: ActorsState
+  access: Access
+}
+
+function confirmedHandle(id: string, identities: IdentitySnapshot | undefined): string | undefined {
+  return identities?.person(id)?.accounts.find((account) => account.id === id)?.handle
+}
+
+function matchingActors(value: string, context: IdentityFilter) {
+  const { identities, actors } = context
+  const ids = actorSet(value, actors)
+  if (!identities) return ids
+  const exact = identities.person(value)
+  if (exact?.actor.id === value) {
+    ids.add(value)
+  }
+  if (value.includes(':')) return ids
+  const handle = value.toLowerCase()
+  for (const id of ids) {
+    const current = confirmedHandle(id, identities)
+    if ((current !== undefined && current.toLowerCase() !== handle) || (id.startsWith('gchat:user:') && identities.person(id)))
+      ids.delete(id)
+  }
+  for (const { id } of Object.values(actors.byId)) {
+    const person = identities.person(id)
+    if (!person || ids.has(person.actor.id)) continue
+    const names = [person.actor.handle, ...person.accounts.flatMap(({ id, handle }) =>
+      id.startsWith('gchat:user:') ? [] : [handle ?? own(actors.byId, id)?.handle])]
+    if (!names.some((name) => name?.toLowerCase() === handle)) continue
+    ids.add(person.actor.id)
+  }
+  return ids
+}
+
+function linkedMentionTerms(id: string, identities: IdentitySnapshot | undefined, actors: ActorsState, importedGitLab = false): string[] {
+  const person = identities?.person(id)
+  if (!person || person.actor.id !== id) return []
+  const terms = importedGitLab ? [id] : meTerms(person.actor)
+  for (const account of person.accounts) {
+    const { id, handle } = account
+    const literal = importedGitLab
+      ? (gitLabAccount(id) ? handle : undefined)
+      : (id.startsWith('gchat:user:') ? undefined : handle ?? own(actors.byId, id)?.handle)
+    terms.push(...meTerms({ id, handle: literal }))
+  }
+  return terms
+}
+
+const gitLabAccount = (id: string) => id.startsWith('gitlab:user:')
+const importedFromGitLab = ({ by, from }: Pick<Message, 'by' | 'from'>) => from !== null && gitLabAccount(by.actor)
+function mentionTermsFor(under: boolean) {
+  const terms = new Set<string>()
+  const prefixes = new Set<string>()
+  function add(term: string) {
+    terms.add(term)
+    if (!under) return
+    const prefix = term.includes(':') ? underPrefix(term) : `${term}/`
+    if (prefix !== null) prefixes.add(prefix)
+  }
+  return { add, match: () => ({ terms: [...terms], prefixes: [...prefixes] }) }
+}
+
+function gitLabMentionMatch(value: string, context: IdentityFilter, ids: Set<string>): MentionMatch | undefined {
+  const identities = context.identities
+  if (!identities) return
+  const { name, under } = nameOrUnder(value)
+  const { add, match } = mentionTermsFor(under)
+  let linked = false
+  let unlinked = false
+  for (const id of ids) {
+    const person = identities.person(id)
+    if (!person) {
+      unlinked = true
+      const actor = own(context.actors.byId, id)
+      if (actor) {
+        add(id)
+        add(mentionTerm(actor.handle))
+      }
+      continue
+    }
+    linked = true
+    if (person.actor.id === id) {
+      for (const term of linkedMentionTerms(id, identities, context.actors, true)) add(term)
+    } else {
+      add(id)
+      const handle = gitLabAccount(id) ? confirmedHandle(id, identities) : undefined
+      if (handle) add(mentionTerm(handle))
+    }
+  }
+  if (!linked) return
+  if (unlinked && value !== 'me') add(mentionTerm(name))
+  return match()
+}
 
 /**
  * What a `--mentions` value matches in a message's text (`mentionTerms`), read as a channel is:
@@ -207,24 +308,25 @@ export type Me = { id: string; handle: string }
  * of every channel also gets each actor the name is, by ID or by handle, through their other name:
  * their handle and ID. Anyone else doesn't, since that would say who goes by what where it can't read.
  */
-export function mentionFilter(value: string, context: { me: Me | null; actors: ActorsState; access: Access }): NonNullable<MessageFilter['mentions']> {
-  if (value === 'me') return { terms: context.me === null ? [] : meTerms(context.me), prefixes: [] }
+export function mentionFilter(value: string, context: IdentityFilter): NonNullable<MessageFilter['mentions']> {
   const { name, under } = nameOrUnder(value)
-  const terms = new Set<string>()
-  const prefixes = new Set<string>()
-  // An ID's are the IDs under it (a principal's profiles, a profile's own), and a handle's the handles it leads.
-  const add = (term: string) => {
-    terms.add(term)
-    const prefix = !under ? null : term.includes(':') ? underPrefix(term) : `${term}/`
-    if (prefix !== null) prefixes.add(prefix)
-  }
-  add(mentionTerm(name))
-  if (!context.access.readsAll) return { terms: [...terms], prefixes: [...prefixes] }
-  for (const id of actorSet(name, context.actors)) {
+  const { add, match } = mentionTermsFor(under)
+  const me = value === 'me' ? context.me : null
+  if (value === 'me' && !me) return match()
+  if (me) meTerms(me).forEach(add)
+  else add(mentionTerm(name))
+  if (!context.access.readsAll) return match()
+  const ids = me ? new Set([me.id]) : matchingActors(name, context)
+  for (const id of ids) {
+    linkedMentionTerms(id, context.identities, context.actors).forEach(add)
+    const actor = own(context.actors.byId, id)
+    if (!actor || me) continue
     add(id)
-    add(mentionTerm(own(context.actors.byId, id)!.handle))
+    if (id.startsWith('gchat:user:') && context.identities?.person(id)) continue
+    add(mentionTerm(confirmedHandle(id, context.identities) ?? actor.handle))
   }
-  return { terms: [...terms], prefixes: [...prefixes] }
+  const gitlab = gitLabMentionMatch(value, context, ids)
+  return gitlab ? { ...match(), gitlab } : match()
 }
 
 /** Whether an author is one of `who`: one of its actors, an actor of one of its principals, or a profile under one of its profiles. */
@@ -246,7 +348,7 @@ const hasLabel = (labels: Record<string, string>, [key, values]: LabelFilter) =>
  */
 export function compileFilter(
   filters: ParsedFilters,
-  context: { me: Me | null; actors: ActorsState; messages?: MessagesState; access: Access },
+  context: IdentityFilter & { messages?: MessagesState },
 ): (message: Message | undefined) => boolean {
   const { access } = context
   const text = filters.text?.toLowerCase()
@@ -266,7 +368,7 @@ export function compileFilter(
     }
     if (re !== undefined && message.id !== re && message.re !== re) return false
     if (by !== null && !covers(by, message.by.actor, message.by.principal)) return false
-    if (mentions !== null && !mentionsIn(message.text, mentions)) return false
+    if (mentions !== null && !mentionsIn(message.text, mentions.gitlab && importedFromGitLab(message) ? mentions.gitlab : mentions)) return false
     if (filters.from !== undefined && (message.from ?? 'board') !== filters.from) return false
     if (text !== undefined && !message.text.toLowerCase().includes(text)) return false
     if (labels.length > 0) {
@@ -291,7 +393,7 @@ export function readableFilter(filter: MessageFilter, known: Iterable<string>, a
 }
 
 /** The filters as the tables take them: handles resolved to who they cover, mentions to the terms they match. */
-export function toMessageFilter(filters: ParsedFilters, context: { me: Me | null; actors: ActorsState; access: Access }): MessageFilter {
+export function toMessageFilter(filters: ParsedFilters, context: IdentityFilter): MessageFilter {
   const out: MessageFilter = {}
   const channel = filters.channel
   if (channel !== undefined)
@@ -375,7 +477,7 @@ export function eventView(event: BoardEvent, after: Message | undefined, actors:
       links ? readableLinks(links, reader) : undefined,
     ),
     ...(after ? { message: view(after, actors, reader) } : {}),
-    ...(actor ? { actor: { id: actor.id, ...actorView(actors, actor.id)! } } : {}),
+    ...(actor ? { actor: { id: actor.id, ...actorView(actors, actor.id, reader.identities)! } } : {}),
   } as BoardEventView
 }
 
@@ -417,9 +519,11 @@ export class FeedProjection {
   private readonly loaded = new Set<number>()
   private readonly reads: BoardReads
   readonly actors: ActorsState
-  private readonly match: (message: Message | undefined) => boolean
+  private match: (message: Message | undefined) => boolean
   private readonly criteria: boolean
   private readonly all: boolean
+  private readonly options: FeedOptions
+  private identity: IdentityEvidence
   private readonly access: Access
   /** Where each board message a view links to lives, for a reader that can't read every channel. */
   private readonly linked = new Map<number, string | undefined>()
@@ -433,9 +537,19 @@ export class FeedProjection {
     this.reads = options.reads
     this.actors = options.actors
     this.access = options.access
-    this.match = compileFilter(options.filters, { me: options.me, actors: options.actors, messages: this.messages, access: options.access })
+    this.options = options
+    this.identity = { identities: options.identities, identityAsOf: options.identityAsOf }
+    this.match = compileFilter(options.filters, { ...options, messages: this.messages })
     this.criteria = hasCriteria(options.filters)
     this.all = options.all
+  }
+
+  async refreshIdentity() {
+    if (!this.options.refreshIdentity) return
+    const evidence = await this.options.refreshIdentity()
+    if (evidence.identities !== this.identity.identities && this.criteria)
+      this.match = compileFilter(this.options.filters, { ...this.options, ...evidence, messages: this.messages })
+    this.identity = evidence
   }
 
   /** Loads what `events` touch, all as of `index`, in two queries rather than two per event. */
@@ -499,9 +613,22 @@ export class FeedProjection {
     await this.loadLinked([...(after?.links ?? []), ...((event.payload as { links?: Link[] }).links ?? [])], event.index, signal)
     const reader: Reader = {
       access: this.access,
+      ...this.identity,
       channelOf: (message) => this.messages.byId[message]?.channel ?? this.linked.get(message),
     }
-    return { index: event.index, view: eventView(event, after, this.actors, reader) }
+    const view = eventView(event, after, this.actors, reader)
+    const { viewer } = this.options
+    if (event.type === 'message.posted' && viewer) {
+      const { by, text, from } = event.payload
+      const importedGitLab = importedFromGitLab({ by, from })
+      const terms = linkedMentionTerms(viewer.id, reader.identities, this.actors, importedGitLab)
+      if (terms.length) {
+        const author = reader.identities?.person(by.actor)?.actor.id ?? by.actor
+        if (!importedGitLab) terms.push(...meTerms(viewer))
+        view.mentionsViewer = author !== viewer.id && mentionsIn(text, { terms, prefixes: [] })
+      }
+    }
+    return { index: event.index, view }
   }
 
   /** Where the messages `links` point to live: each version says where its message is now. */
@@ -536,16 +663,14 @@ function nextOrAbort<T>(
   })
 }
 
-export type FeedOptions = {
+export type FeedOptions = IdentityFilter & {
   session: BoardSession
   reads: BoardReads
   after: number | undefined
   filters: ParsedFilters
   all: boolean
-  me: Me | null
-  actors: ActorsState
-  /** What the subscriber may read; an open stream keeps what it had when it opened. */
-  access: Access
+  viewer?: Me | undefined
+  refreshIdentity?: (() => Promise<IdentityEvidence>) | undefined
 }
 
 /** Where a feed starts: `after`, or the head when it's omitted or past it. And whether a channel was ever renamed. */
@@ -574,7 +699,7 @@ export async function lastFeed(options: FeedOptions, last: number, signal: Abort
     const from = Math.max(1, to - PAGE + 1)
     const stretch = (await options.session.history({ gte: from, lte: to })) as BoardEvent[]
     // Each stretch is read as a feed that starts right before it would be.
-    const feed = new FeedProjection(options, renamed)
+    const feed = new FeedProjection({ ...options, viewer: undefined }, renamed)
     await feed.preload(stretch, from - 1)
     const found: BoardEventView[] = []
     for (const event of stretch) {
@@ -608,7 +733,7 @@ async function asNow(options: FeedOptions, events: BoardEventView[], head: numbe
     if (id === null || !event.message) return [event]
     const current = now.get(id)
     if (!current || !options.access.readable(current.channel)) return []
-    const message = view(current, options.actors, reader)
+    const message = view(current, options.actors, { ...reader, identities: options.identities, identityAsOf: options.identityAsOf })
     if (byWords && (message.deleted || message.text !== event.message.text)) return []
     const payload: Record<string, unknown> = { ...(event.payload as Record<string, unknown>) }
     for (const key of CONTENT) {
@@ -653,6 +778,7 @@ export async function pollFeed(
     while (true) {
       const next = await nextOrAbort(iterator, until)
       if (next === null || next.done) return { events, cursor }
+      await feed.refreshIdentity()
       const item = await feed.step(next.value as BoardEvent, until)
       cursor = item.index
       if (item.view) {

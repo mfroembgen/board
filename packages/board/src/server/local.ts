@@ -19,6 +19,7 @@ export type LocalOptions = {
   dir?: string
   /** Keeps the board in memory, attachments too, for tests: nothing is written, and it's gone with the process. */
   memory?: boolean
+  identities?: import('./identities.ts').ResolveIdentities | undefined
 }
 
 /** A board kept in this process. `close()` closes its file, once nothing uses it. */
@@ -65,6 +66,7 @@ function unwritable(error: unknown): string {
 export function local(options: LocalOptions = {}): LocalBackend {
   const dir = resolve(options.dir ?? '.board')
   let binding: BoardBinding | null = null
+  let decided: NonNullable<Trust['decided']>
   let opening: Promise<{ backend: ReturnType<typeof a2>; store: BoardStore; scheduler: LocalScheduler }> | null = null
 
   /** The board, opened on its first use: binding does no I/O. One that didn't open is tried again on the next call. */
@@ -87,8 +89,9 @@ export function local(options: LocalOptions = {}): LocalBackend {
         }
       }
       const scheduler = localScheduler()
-      const backend = a2({ store, scheduler, blob: options.memory ? memoryBlob() : fsBlob(join(dir, file)) })
+      const backend = a2({ store, scheduler, identities: options.identities, blob: options.memory ? memoryBlob() : fsBlob(join(dir, file)) })
       backend.bind(bound)
+      decided = backend.trust.decided
       return { backend, store, scheduler }
     })()
     opening.catch(() => (opening = null))
@@ -102,10 +105,15 @@ export function local(options: LocalOptions = {}): LocalBackend {
   return {
     ...methods,
     routes: [],
+    settlementWriters: async (...args: Parameters<NonNullable<Backend['settlementWriters']>>) => (await open()).backend.settlementWriters(...args),
+    ...(options.identities ? {
+      settlementActors: async (...args: Parameters<ProtocolMethods['actors']>) => (await open()).backend.settlementActors!(...args),
+    } : {}),
     // The board lives here: board() lets its people and own deployments in by default.
     keeps: true,
     trust: {
       grants: async () => (await open()).backend.trust.grants(),
+      decided: (access, grants) => decided(access, grants),
     } satisfies Trust,
     bind(given: BoardBinding) {
       if (binding) throw new Error('local: this backend already serves a board: create one local() per board()')

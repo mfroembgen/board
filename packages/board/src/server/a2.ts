@@ -5,6 +5,7 @@ import { A2Error, idempotentId, reducer } from 'experimental-a2'
 import { appendTogether, consumer, createServer, type A2Scheduler, type ConsumerContext } from 'experimental-a2/server'
 import { boardContract, inboxContract, INBOXES_SESSION, inboxSession, SCHEDULES_SESSION, type InboxEvent } from '../contract/contract.ts'
 import { BOARD_SESSION, type BoardEvent, type BoardEvents } from '../contract/events.ts'
+import { linkedDirectory, resolveIdentities, type ResolveIdentities } from './identities.ts'
 import { createTrust } from './trust.ts'
 import { createRenames, StaleAccess } from './renames.ts'
 import { createSchemas } from './schemas.ts'
@@ -63,6 +64,7 @@ export type A2Options = {
    * platform's files where they are. `local()` always passes one.
    */
   blob?: BlobStore
+  identities?: ResolveIdentities | undefined
 }
 
 const boardServer = (options: A2Options) =>
@@ -321,7 +323,14 @@ function build(options: A2Options, binding: BoardBinding) {
     if (root && root.re === null) return root.id
     throw notFound(`message not found: #${value}`, 'message_not_found')
   }
+  const resolve = options.identities
+  const localIdentities: ResolveIdentities | undefined = resolve && (async () => {
+    const { byOwner } = await registry.state()
+    if (Object.values(byOwner).some(({ sync }) => sync.length > 0)) return undefined
+    return resolve()
+  })
   const writes: WriteContext = {
+    identities: localIdentities,
     session,
     reads,
     // The board's grants, made below, are a session of their own in the same log: a rename moves
@@ -532,6 +541,59 @@ function build(options: A2Options, binding: BoardBinding) {
       throw forbidden(`this token doesn't sync ${source.key} here: its board registers its sync entries`)
   }
 
+  const identitiesFor = (caller: Caller, access: Access) =>
+    resolveIdentities(access, ownSync(caller) ? undefined : localIdentities)
+
+  const inboxViewer = async (caller: Caller) => ({
+    ...await identityOf(caller),
+    evidenceFor: (access: Access) => identitiesFor(caller, access),
+  })
+
+  async function listActors(caller: Caller, query: Parameters<ProtocolMethods['actors']>[1], project: boolean) {
+    const { id: only, handle: handles, prefix, after, limit = ACTORS_LIMIT_DEFAULT } = query
+    const { principal, actor } = (await identityOf(caller))
+    const { state, index, directory } = await actorsNow()
+    // A reader of every channel sees everyone; anyone else, who wrote, was mentioned by ID, or reacted where they read, and themselves.
+    let shown: ((found: { id: string }) => boolean) | undefined
+    if (!principal.access.readsAll) {
+      const ids = await actorsIn(principal.access)
+      shown = ({ id }) => id === actor.id || ids.has(id)
+    }
+    // Named by ID, or by a handle in full: whoever has it, since several can.
+    const having = (handle: string) => (Object.hasOwn(state.byHandle, handle.toLowerCase()) ? state.byHandle[handle.toLowerCase()]! : [])
+    const wanted = only || handles ? new Set([...(only ?? []), ...(handles ?? []).flatMap(having)]) : null
+    // By handle, a page at a time: what's under a profile only by a prefix that reaches it, or by name.
+    const identities = project && (await identitiesFor(caller, principal.access)).identities
+    let entries = directory
+    if (identities) {
+      entries = actorDirectory(linkedDirectory(state, identities, only, handles))
+    } else if (wanted) {
+      entries = actorDirectory([...wanted].flatMap((id) => (Object.hasOwn(state.byId, id) ? [state.byId[id]!] : [])))
+    }
+    const page = actorsPage(entries, { prefix, after, limit, named: !!wanted, ...(shown ? { shown } : {}) })
+    const actors = page.actors.map((found) => {
+      const { host: _host, via: _via, ...a } = found
+      const via = viaOfRecord(found)
+      return { ...a, ...(via ? { via } : {}), ...(verifiedRecord(found) ? { verified: true as const } : {}) }
+    })
+    return { actors, cursor: ref(index), next: page.next }
+  }
+
+  const settlementActors: ProtocolMethods['actors'] = (caller, query) => agreed(true, caller, (as) => listActors(as, query, false))
+
+  async function sourceThread(caller: Caller, id: string, signal: AbortSignal) {
+    const { principal } = await identityOf(caller)
+    const at = await messageAt(id)
+    const message = await reads.message(at, signal)
+    if (!message || !principal.access.readable(message.channel)) throw notFound(`message not found: #${at}`, 'message_not_found')
+    return { access: principal.access, ...await reads.thread(message.re ?? message.id, signal) }
+  }
+
+  async function settlementWriters(caller: Caller, id: string, signal: AbortSignal) {
+    const { messages } = await agreed(true, caller, (as) => sourceThread(as, id, signal))
+    return messages.map(({ by }) => by.actor)
+  }
+
   const methods: ProtocolMethods = {
     async discovery() {
       // As its own code sees it: board() answers a request with who the board is to it, the URL it
@@ -568,12 +630,12 @@ function build(options: A2Options, binding: BoardBinding) {
       }
       return body
     },
-    inboxItems: async (caller, query, signal) => inbox.items(await identityOf(caller), query, signal),
-    inboxEvents: async (caller, query, signal) => inbox.events(await identityOf(caller), query, signal),
-    addInboxItem: async (caller, body, signal) => inbox.add(await identityOf(caller), body, signal),
+    inboxItems: async (caller, query, signal) => inbox.items(await inboxViewer(caller), query, signal),
+    inboxEvents: async (caller, query, signal) => inbox.events(await inboxViewer(caller), query, signal),
+    addInboxItem: async (caller, body, signal) => inbox.add(await inboxViewer(caller), body, signal),
     removeInboxItem: async (caller, body, signal) => inbox.remove(await identityOf(caller), body, signal),
-    markInboxItem: async (caller, body, signal) => inbox.mark(await identityOf(caller), body, signal),
-    snoozeInboxItem: async (caller, body, signal) => inbox.snooze(await identityOf(caller), body, signal),
+    markInboxItem: async (caller, body, signal) => inbox.mark(await inboxViewer(caller), body, signal),
+    snoozeInboxItem: async (caller, body, signal) => inbox.snooze(await inboxViewer(caller), body, signal),
     follow: async (caller, body, signal) => inbox.follow(await identityOf(caller), body, signal),
     unfollow: async (caller, body, signal) => inbox.unfollow(await identityOf(caller), body, signal),
     follows: async (caller, query, signal) => inbox.follows(await identityOf(caller), query, signal),
@@ -593,29 +655,7 @@ function build(options: A2Options, binding: BoardBinding) {
     async renameChannel(caller, { from, to }) {
       return writeRename(writes, { identity: await identityOf(caller), from, to })
     },
-    async actors(caller, { id: only, handle: handles, prefix, after, limit = ACTORS_LIMIT_DEFAULT }) {
-      const { principal, actor } = (await identityOf(caller))
-      const { state, index, directory } = await actorsNow()
-      // A reader of every channel sees everyone; anyone else, who wrote, was mentioned by ID, or reacted where they read, and themselves.
-      let shown: ((found: { id: string }) => boolean) | undefined
-      if (!principal.access.readsAll) {
-        const ids = await actorsIn(principal.access)
-        shown = ({ id }) => id === actor.id || ids.has(id)
-      }
-      // Named by ID, or by a handle in full: whoever has it, since several can.
-      const having = (handle: string) => (Object.hasOwn(state.byHandle, handle.toLowerCase()) ? state.byHandle[handle.toLowerCase()]! : [])
-      const wanted = only || handles ? new Set([...(only ?? []), ...(handles ?? []).flatMap(having)]) : null
-      // By handle, a page at a time: what's under a profile only by a prefix that reaches it, or by name.
-      const page = wanted
-        ? actorsPage(actorDirectory([...wanted].flatMap((id) => (Object.hasOwn(state.byId, id) ? [state.byId[id]!] : []))), { prefix, after, limit, named: true, ...(shown ? { shown } : {}) })
-        : actorsPage(directory, { prefix, after, limit, ...(shown ? { shown } : {}) })
-      const actors = page.actors.map((found) => {
-        const { host: _host, via: _via, ...a } = found
-        const via = viaOfRecord(found)
-        return { ...a, ...(via ? { via } : {}), ...(verifiedRecord(found) ? { verified: true as const } : {}) }
-      })
-      return { actors, cursor: ref(index), next: page.next }
-    },
+    actors: (caller, query) => listActors(caller, query, true),
     async channelMessages(caller, query) {
       const { principal } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
@@ -625,7 +665,7 @@ function build(options: A2Options, binding: BoardBinding) {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         limit,
       })
-      const reader = await reads.reader(principal.access, messages)
+      const reader = { ...await reads.reader(principal.access, messages), ...await identitiesFor(caller, principal.access) }
       // A page after a cursor that its limit cut short stops at its last message, so reading on from its cursor
       // reaches the rest; any other has all there is, up to where the board is now.
       const stopped = query.after !== undefined && messages.length === limit ? messages.at(-1)!.id : position
@@ -634,13 +674,15 @@ function build(options: A2Options, binding: BoardBinding) {
     async threads(caller, query) {
       const { principal, actor } = (await identityOf(caller))
       const { state: actors } = await session.state(actorsReducer)
-      const { filter, through } = await readable(toMessageFilter(query, { me: { id: actor.id, handle: actor.handle }, actors, access: principal.access }), principal.access)
+      const { access } = principal
+      const identity = await identitiesFor(caller, access)
+      const { filter, through } = await readable(toMessageFilter(query, { me: actor, actors, access, ...identity }), access)
       const { threads, position, older } = await reads.threads(filter, {
         ...(query.after !== undefined ? { after: cursorAt(query.after) } : {}),
         ...(query.before !== undefined ? { before: olderAt(query.before) } : {}),
         limit: query.limit ?? 50,
       })
-      const reader = await reads.reader(principal.access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root])))
+      const reader = { ...await reads.reader(access, threads.flatMap((t) => (t.last ? [t.root, t.last] : [t.root]))), ...identity }
       return {
         threads: threads.map((t) => ({ message: view(t.root, actors, reader), replies: t.replies, last: t.last && view(t.last, actors, reader) })),
         cursor: ref(Math.min(position, through)),
@@ -648,11 +690,8 @@ function build(options: A2Options, binding: BoardBinding) {
       }
     },
     async message(caller, { id, after, limit }, signal) {
-      const { principal } = (await identityOf(caller))
-      const at = await messageAt(id)
-      const message = await reads.message(at, signal)
-      if (!message || !principal.access.readable(message.channel)) throw notFound(`message not found: #${at}`, 'message_not_found')
-      const [{ messages, cursor }, { state: actors }] = await Promise.all([reads.thread(message.re ?? message.id, signal), session.state(actorsReducer)])
+      const { access, messages, cursor } = await sourceThread(caller, id, signal)
+      const { state: actors } = await session.state(actorsReducer)
       const [root, ...all] = messages
       // The replies after one of its messages, the first `limit` of them; or with no message, the newest.
       const afterAt = after === undefined ? undefined : await messageAt(after)
@@ -660,7 +699,7 @@ function build(options: A2Options, binding: BoardBinding) {
       if (from === -1) throw new HttpError(400, 'invalid_request', `after: ${after} isn't a message of this thread`)
       const rest = all.slice(from)
       const replies = limit === undefined ? rest : after === undefined ? rest.slice(-limit) : rest.slice(0, limit)
-      const reader = await reads.reader(principal.access, messages)
+      const reader = { ...await reads.reader(access, messages), ...await identitiesFor(caller, access) }
       return {
         message: view(root!, actors, reader),
         replies: replies.map((reply) => view(reply, actors, reader)),
@@ -927,7 +966,11 @@ function build(options: A2Options, binding: BoardBinding) {
       const { principal, actor } = (await identityOf(caller))
       const after = query.after !== undefined ? cursorAt(query.after) : undefined
       const { state: actors } = await session.state(actorsReducer)
-      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: { id: actor.id, handle: actor.handle }, actors, access: principal.access }
+      const { access } = principal
+      const identity = await identitiesFor(caller, access)
+      const viewer = principal.kind === 'person' ? { id: principal.id, handle: principal.handle } : undefined
+      const refreshIdentity = localIdentities && access.readsAll && !ownSync(caller) ? () => identitiesFor(caller, access) : undefined
+      const feed = { session, reads, after, filters: query, all: query.all ?? false, me: actor, viewer, actors, access, ...identity, refreshIdentity }
       const { events, cursor } = query.last !== undefined ? await lastFeed(feed, query.last, signal) : await pollFeed(feed, (query.wait ?? 0) * 1000, signal)
       return { events, cursor: ref(cursor) }
     },
@@ -1540,6 +1583,8 @@ function build(options: A2Options, binding: BoardBinding) {
   return {
     methods,
     agreed,
+    settlementActors,
+    settlementWriters,
     schedules,
     trust: access.trust,
     /** The scheduler's callback, for every A2 server behind the board. */
@@ -1597,6 +1642,10 @@ export function a2(options: A2Options) {
     ...methods,
     // Everything it answers is the protocol's.
     routes: [] as BackendRoute[],
+    ...(options.identities ? {
+      settlementActors: async (...args: Parameters<ProtocolMethods['actors']>) => (await ready()).settlementActors(...args),
+    } : {}),
+    settlementWriters: async (...args: Parameters<NonNullable<Backend['settlementWriters']>>) => (await ready()).settlementWriters(...args),
     // The board lives here: board() lets its people and own deployments in by default.
     keeps: true,
     // Its grants, in its log: board() checks requests against them.
