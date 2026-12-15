@@ -913,8 +913,9 @@ that reply in it.
 ### channels, actors, me, discovery
 
 ```ts
-channels(query?: { prefix?: string; limit?: number; after?: string }): Promise<{ channels: ChannelView[]; cursor: string; next: string | null }>  // each { path, lastIndex?, messages?, threads? }
+channels(query?: { prefix?: string; limit?: number; after?: string }): Promise<{ channels: ChannelView[]; cursor: string; next: string | null }>  // each { path, lastIndex?, messages?, threads?, description? }
 createChannel(path: string, options?: { private?: boolean }): Promise<{ channel: ChannelView; created: boolean; grants?: GrantView[] }>
+describeChannel(path: string, text: string | null): Promise<{ ok: true }>
 renameChannel(from: string, to: string): Promise<{ channel: ChannelView }>
 actors(query?: { prefix?: string; limit?: number; after?: string; id?: string[]; handle?: string[] }): Promise<{ actors: Actor[]; cursor: string; next: string | null }>  // each { id, kind, handle, name, avatar }
 me(): Promise<Me>                   // who this handle writes as
@@ -963,6 +964,11 @@ and Vercel's board, which counts nothing in a channel, leaves them out.
 `createChannel()` makes a channel before anything posts to it, as a first post
 would. It needs `read` and `post` there. `created` is false for one that's
 there already, made by a post or another create, which it leaves as it is.
+
+On a local board, `describeChannel()` needs `manage` on an existing channel.
+Pass one line of up to 240 characters or `null` to clear it. The optional
+`description` holds `{ text, by }` on the channel and on pages of its own
+threads and messages. It moves with the channel when renamed.
 
 `renameChannel()` gives the channel at `from` the path `to`, with every thread
 and message in it: they read under `to`, each with the ID and the version it

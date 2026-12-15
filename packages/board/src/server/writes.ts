@@ -919,6 +919,25 @@ export async function writeChannel(ctx: WriteContext, input: { identity: Identit
   return { channel: { path: input.path, lastIndex: 0, messages: 0, threads: 0 }, created: true }
 }
 
+export async function writeDescription(ctx: WriteContext, identity: Identity, path: string, text: string | null) {
+  const { access } = identity.principal
+  authorize(access, 'manage', path)
+  const seen = seenFor(identity, (await ctx.session.state(actorsReducer)).state)
+  const rows = await whileHeadMoves(async () => {
+    const { state, index } = await ctx.reads.channels({ through: 'latest' })
+    authorize(access, 'manage', path)
+    const channel = own(state.byPath, path)
+    if (!channel) throw new HttpError(404, 'channel_not_found', `no channel ${path}`)
+    if ((channel.description?.text ?? null) === text) return []
+    return appendIfLast(ctx.session, index, [
+      ...(seen ? [seen] : []),
+      { type: 'channel.described', payload: { channel: path, text, by: identity.author } },
+    ])
+  })
+  await untilApplied(ctx, rows)
+  return { ok: true as const }
+}
+
 /**
  * A channel under another path, with everything in it. It needs `manage` where the channel is and
  * where it goes, refused alike whether either is there: who manages both may know. Only a channel

@@ -54,6 +54,12 @@ export const storable = (value: string) => !value.includes('\u0000') && value.is
 /** `value` as the board keeps it, for what comes in from a platform: without NUL, and a lone surrogate as U+FFFD. */
 export const toStorable = (value: string) => value.replaceAll('\u0000', '').toWellFormed()
 
+export const ChannelDescription = z
+  .string()
+  .max(240, 'a channel description is at most 240 characters')
+  .refine((text) => text.trim().length > 0, 'a channel description is empty')
+  .refine((text) => storable(text) && !/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(text), 'a channel description takes one line of plain text')
+
 /** A message's text as a request sends it: its length is the backend's to judge. */
 export const SentText = z
   .string()

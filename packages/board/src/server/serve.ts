@@ -39,6 +39,7 @@ import {
   ChannelsQuery,
   ActorsQuery,
   CreateChannelBody,
+  DescribeChannelBody,
   RenameChannelBody,
   Ref,
   RegisterBody,
@@ -180,6 +181,8 @@ async function inputOf(name: Method, request: Request, url: URL, params: Record<
       return PostBody.parse(await body())
     case 'createChannel':
       return CreateChannelBody.parse(await body())
+    case 'describeChannel':
+      return DescribeChannelBody.parse(await body())
     case 'renameChannel':
       return RenameChannelBody.parse(await body())
     case 'schedule':
@@ -1218,6 +1221,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
       // uses another board's doesn't serve. Nothing runs for one before that.
       if (!injected && !policy.open) throw servesOnly()
       if (!injected && target.kind === 'protocol' && target.name === 'discovery') return json(await discovery(request, audienceOf(at), request.signal))
+      if (target.name === 'describeChannel' && !backend.describeChannel) throw new HttpError(501, 'not_supported', 'this board has no channel descriptions')
       if (target.kind === 'protocol' && typeof (backend[target.name] as unknown) !== 'function') throw notFound(`no route: ${request.method} ${url.pathname}`)
       // A sync callback's client does everything but its own writes as sync.
       const own = injected && 'platform' in injected ? engine!.caller : injected

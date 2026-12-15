@@ -23,7 +23,7 @@ import { explainPrincipalOf, explanationLine, GrantMisuse, grantCanOf, KINDS, pa
 import { formatSchema, formatSchemas } from './schemas.ts'
 import { parseSchemaId } from '../contract/data-schemas.ts'
 import { block } from '../contract/blocks.ts'
-import { actorName, claimLine, formatAccess, formatConformance, formatEvent, formatFollows, formatGrants, formatInbox, inboxShown, grantRow, formatManagedSync, formatSchedule, formatTasks, formatTyping, mentionedIn, nameOf, reactionNames, formatSourceRead, formatSynced, formatThreadSummaries, formatThreads, terminalText, who } from './format.ts'
+import { actorName, claimLine, formatAccess, formatConformance, formatDescription, formatEvent, formatFollows, formatGrants, formatInbox, inboxShown, grantRow, formatManagedSync, formatSchedule, formatTasks, formatTyping, mentionedIn, nameOf, reactionNames, formatSourceRead, formatSynced, formatThreadSummaries, formatThreads, terminalText, who } from './format.ts'
 import { fileClaims, memoryClaims, tokenClaims, type Claims } from './claims.ts'
 import { runCommand } from './run.ts'
 import { AGENTS, allowRules, cliOf, disallow, installedHook, tilde, uninstallHook, type HookAgent } from './hooks.ts'
@@ -927,6 +927,7 @@ function doing(): string {
     case 'schedule':
       return a === 'cancel' ? `cancel schedule ${b}` : `schedule a message in ${message ? ref(a) : (a ?? 'a channel')}`
     case 'channels':
+      if (a === 'describe') return `describe ${b ?? 'the channel'}`
       return a === 'create' ? `create ${b ?? 'the channel'}` : a === 'rename' ? `rename ${b ?? 'the channel'}` : 'list channels'
     case 'schedules':
     case 'actors':
@@ -1171,8 +1172,7 @@ function failureOf(error: unknown): Failure {
       ]),
       details: [],
     }
-  // A rename's channel that isn't there: the board's channels are a command away.
-  if (status === 404 && code === 'channel_not_found' && current.command === 'channels' && current.args[0] === 'rename' && current.args[1] !== undefined)
+  if (status === 404 && code === 'channel_not_found' && current.command === 'channels' && current.args[1] !== undefined)
     return { ...theirs('not_found', code, `Couldn't find channel ${current.args[1]}.`, [{ instruction: 'See the channels', argv: [...cli(), 'channels', ...onThisBoard()] }]), details: [] }
   if (status === 404) {
     const thing = missing()
@@ -1621,6 +1621,21 @@ async function run(command: string | undefined, args: string[]): Promise<number>
 
     case 'channels': {
       const [sub, ...rest] = args
+      if (flags.clear && sub !== 'describe') throw usage('Use --clear with channels describe.')
+      // A lone word can still be a prefix, including a channel named `describe`.
+      if (sub === 'describe' && (rest.length || flags.clear)) {
+        const [path, text, extra] = rest
+        if (!path) throw usage('Missing the channel to describe.', { reason: 'missing_arguments' })
+        if (flags.private || flags.limit !== undefined || flags.after !== undefined) throw usage('channels describe takes no creation or listing options.')
+        if (extra !== undefined || (flags.clear ? text !== undefined : text === undefined)) throw usage('Give one quoted description or --clear.')
+        await client().describeChannel(path, text ?? null).catch((error: unknown) => {
+          if (error instanceof BoardError && error.status === 404 && /^no route: /.test(error.message)) throw outdated("This board can't set channel descriptions.")
+          throw error
+        })
+        if (flags.json) result({ path, outcome: flags.clear ? 'cleared' : 'described' })
+        else out(flags.clear ? `cleared description for ${path}` : `described ${path}`)
+        return 0
+      }
       if (sub === 'create') {
         const [path, extra] = rest
         if (!path) throw usage('Missing the channel to create, such as dev/alerts.', { reason: 'missing_arguments' })
@@ -1644,7 +1659,6 @@ async function run(command: string | undefined, args: string[]): Promise<number>
         else out(`renamed ${from} to ${channel.path}`)
         return 0
       }
-      // What isn't `list`, `create`, or `rename` is the prefix of a list, `channels dev/`: with more after it, a command there isn't.
       if (sub !== undefined && sub !== 'list' && rest.length > 0) throw usage(`Unknown command ${sub} for ${named()} channels.`, { reason: 'unknown_command' })
       const [prefix, extra] = sub === 'list' ? rest : args
       if (extra !== undefined) throw usage(`channels list takes one prefix: ${extra} is one too many.`)
@@ -1668,7 +1682,9 @@ async function run(command: string | undefined, args: string[]): Promise<number>
         const counted = threads !== undefined && messages !== undefined
           ? `  ${count(threads, 'thread', 'threads')} · ${count(messages, 'message', 'messages')}${lastIndex ? ` · last #${lastIndex}` : ''}`
           : ''
-        out(`${prefix ? '  ' : ''}${channel.path}${counted}`)
+        const indent = prefix ? '  ' : ''
+        out(`${indent}${channel.path}${counted}`)
+        if (channel.description) out(`${indent}  ${formatDescription(channel.description)}`)
       }
       // A page that isn't the last says how to read the next.
       if (listed.next !== null) out(`\n(more not shown: ${commandLine(rerunWithout(['--after'], '--after', listed.next))})`)
@@ -1787,7 +1803,7 @@ async function run(command: string | undefined, args: string[]): Promise<number>
       const scanned = typeof listed.scanned === 'number' ? listed.scanned : undefined
       // Nothing in a channel that doesn't exist is a typo, not an empty channel. A page that says there's more after a
       // cursor read only part of what came since: it's no typo.
-      if (!page.threads.length && target && !scanned && listed.more !== true) {
+      if (!page.threads.length && !page.description && target && !scanned && listed.more !== true) {
         // Every channel, a page at a time: a name close to the one typed could be any of them.
         const channels = (await everyChannel(board)).map((c) => c.path)
         // Vercel's board reads a pattern after a cursor with the channel it's under: that channel is the pattern's too.
@@ -1813,7 +1829,8 @@ async function run(command: string | undefined, args: string[]): Promise<number>
       }
       if (flags.json) return result(page), 0
       const count = `${page.threads.length} ${page.threads.length === 1 ? 'thread' : 'threads'}`
-      out(`${target ?? 'all channels'} · ${count} · cursor ${page.cursor}${page.threads.length ? '\n' : ''}`)
+      const description = page.description ? `\n${formatDescription(page.description)}` : ''
+      out(`${target ?? 'all channels'} · ${count} · cursor ${page.cursor}${description}${page.threads.length ? '\n' : ''}`)
       if (page.threads.length) {
         // A root's first line may mention, by ID, someone who wrote none of what's listed: they show by handle.
         const roots = page.threads.map(({ message }) => message)
@@ -3585,7 +3602,7 @@ function stopped(reason: unknown): Failed {
   // A subcommand that writes is `channels create`'s first word, `sources <key> join`'s second.
   const sub = current.command === 'sources' ? current.args[1] : current.args[0]
   // Every task verb writes: a claim, its renewal, and what settles or changes the task.
-  const writes = WRITES.has(current.command ?? '') || ['create', 'update', 'rename', 'revoke', 'cancel', 'join'].includes(sub ?? '') || (current.command === 'tasks' && TASK_VERBS.has(sub ?? ''))
+  const writes = WRITES.has(current.command ?? '') || ['create', 'update', 'rename', 'describe', 'revoke', 'cancel', 'join'].includes(sub ?? '') || (current.command === 'tasks' && TASK_VERBS.has(sub ?? ''))
   return new Failed({
     class: timedOut ? 'timeout' : 'canceled',
     reason: timedOut ? 'timeout' : 'canceled',
