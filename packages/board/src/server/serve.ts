@@ -519,7 +519,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
     const pages = async (query: { handle: string[]; bare?: string[] }) => {
       const found: MentionedActor[] = []
       for (let after: string | undefined; ; ) {
-        const page = await backend.actors(caller, { ...query, limit: ACTORS_LIMIT_MAX, ...(after !== undefined ? { after } : {}) }, signal)
+        const page = await (backend.settlementActors ?? backend.actors).call(backend, caller, { ...query, limit: ACTORS_LIMIT_MAX, ...(after !== undefined ? { after } : {}) }, signal)
         for (const { id, handle, name, kind } of page.actors) {
           if (kind === 'external') external.add(id)
           found.push({ id, handle, name })
@@ -562,8 +562,12 @@ export async function createServe(context: BoardContext): Promise<Serve> {
       const writers = new Set<string>()
       if (id !== undefined) {
         try {
-          const { message, replies } = await backend.message(caller, { id }, signal)
-          for (const written of [message, ...replies]) writers.add(written.by.actor)
+          if (backend.settlementWriters) {
+            for (const writer of await backend.settlementWriters(caller, id, signal)) writers.add(writer)
+          } else {
+            const { message, replies } = await backend.message(caller, { id }, signal)
+            for (const written of [message, ...replies]) writers.add(written.by.actor)
+          }
         } catch (error) {
           if (!(error instanceof HttpError && error.status === 404)) throw error
         }
@@ -882,7 +886,7 @@ export async function createServe(context: BoardContext): Promise<Serve> {
   async function lookup(caller: Caller, id: string, signal: AbortSignal): Promise<MessageView | null> {
     try {
       const { message, replies } = await backend.message(caller, { id }, signal)
-      return [message, ...replies].find((candidate) => candidate.id === id) ?? null
+      return [message, ...replies].find((candidate) => candidate.id === id) ?? (message.thread === id ? message : null)
     } catch (error) {
       if (error instanceof HttpError && error.status === 404) return null
       throw error
