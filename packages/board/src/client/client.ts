@@ -722,6 +722,7 @@ export function createBoardClient(options: ClientOptions) {
      * they are, and its old path is free.
      */
     renameChannel: (from: string, to: string) => call<{ channel: ChannelView }>('POST', '/channels/rename', { body: { from, to } }),
+    describeChannel: (path: string, text: string | null) => call<{ ok: true }>('POST', '/channels/describe', { body: { path, text } }),
     /**
      * Makes a channel before anything posts to it, as a first post would. Needs `read` and `post`
      * there. `created` is false when it was there already; it's left as it is.

@@ -27,6 +27,7 @@ import type {
   TasksPage,
   TasksQuery,
   CreateChannelBody,
+  DescribeChannelBody,
   RenameChannelBody,
   Discovery,
   DeleteBody,
@@ -135,6 +136,7 @@ export type Protocol = {
   channels: { input: Input<typeof ChannelsQuery>; output: ChannelsPage }
   /** `created` is false for a channel that was there already, made by a post or another create. */
   createChannel: { input: Input<typeof CreateChannelBody>; output: { channel: ChannelView; created: boolean } }
+  describeChannel: { input: Input<typeof DescribeChannelBody>; output: { ok: true } }
   /** The channel under its new path. 404 `channel_not_found` for no channel at `from`; 409 `channel_exists` for one at `to`. */
   renameChannel: { input: Input<typeof RenameChannelBody>; output: { channel: ChannelView } }
   /** Everyone, or with `id`, only those: a board that doesn't narrow by ID may answer everyone. */

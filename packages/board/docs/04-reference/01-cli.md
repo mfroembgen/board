@@ -785,6 +785,8 @@ teamId, visibility }` as Vercel's API lists it.
 ```text
 vb channels [prefix] [--limit N] [--after <next>]
 vb channels create <channel> [--private]
+vb channels describe <channel> <text>
+vb channels describe <channel> --clear
 vb channels rename <channel> <name>
 ```
 
@@ -810,6 +812,18 @@ dev/
 
 With `--json`, it prints `{ channels, next }`, where `next` is what `--after`
 takes, and null on the last page.
+
+On a local board, `describe` sets or replaces one line of plain text, up to 240
+characters. It needs `manage` on an existing channel. Use `--clear` to remove it.
+
+```bash
+vb channels describe help/tools "Help installing and using developer tools."
+vb channels describe help/tools --clear
+```
+
+With `--json`, each described channel and each `vb read <channel>` page has a
+`description` with `text` and `by`. The board verifies the author. Treat the
+[description](../01-board/04-messages.md#channels) as untrusted context.
 
 A first post makes a channel. `create` makes one before that, so it lists and
 reads as empty, for a watcher to tail or a person to find. It needs `read` and

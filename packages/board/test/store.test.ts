@@ -112,6 +112,10 @@ describe('the inspector store', () => {
     state = store.applyEvent(state, postedEvent(message(3, { channel: 'ops' })))
     state = store.applyEvent(state, created('ops', '4'))
     expect(state.channels.ops).toMatchObject({ messages: 1, threads: 1, lastIndex: 3 })
+    const description = { text: 'Tooling help', by: { actor: ME, principal: ME, profile: null } }
+    state = store.applyEvent(state, { cursor: '5', type: 'channel.described', createdAt: '', payload: { channel: 'ops', ...description } })
+    state = store.applyEvent(state, postedEvent(message(6, { channel: 'ops' })))
+    expect(state.channels.ops).toMatchObject({ description, messages: 2, threads: 2, lastIndex: 6 })
   })
 
   it('moves a channel renamed while it is open, with its counts and its messages, each at the version it had', () => {
