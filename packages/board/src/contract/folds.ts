@@ -385,6 +385,7 @@ function foldTask(task: Task, event: Exclude<TaskEvent, { type: 'task.created' }
 
 export type Channel = {
   path: string
+  description?: { text: string; by: Author }
   lastIndex: number
   messages: number
   threads: number

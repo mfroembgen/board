@@ -27,7 +27,7 @@ type Pattern = { method: string; pattern: RegExp; names: string[]; target: Targe
 
 /** Every protocol method, by the route it's served at. */
 export const METHODS: readonly Method[] = [
-  'discovery', 'me', 'inboxItems', 'inboxEvents', 'addInboxItem', 'removeInboxItem', 'markInboxItem', 'snoozeInboxItem', 'follow', 'unfollow', 'follows', 'channels', 'createChannel', 'renameChannel', 'actors', 'channelMessages', 'threads', 'message', 'post', 'posted', 'edit', 'delete', 'react', 'label',
+  'discovery', 'me', 'inboxItems', 'inboxEvents', 'addInboxItem', 'removeInboxItem', 'markInboxItem', 'snoozeInboxItem', 'follow', 'unfollow', 'follows', 'channels', 'createChannel', 'describeChannel', 'renameChannel', 'actors', 'channelMessages', 'threads', 'message', 'post', 'posted', 'edit', 'delete', 'react', 'label',
   'schedule', 'schedules', 'cancelSchedule',
   'createSync', 'syncs', 'removeSync',
   'tasks', 'createTask', 'createTasks', 'createdTasks', 'claimReadyTask', 'claimTask', 'renewTask', 'releaseTask', 'completeTask', 'failTask', 'blockTask', 'unblockTask', 'reopenTask', 'assignTask', 'setTaskNeeds', 'cancelTask',

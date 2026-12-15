@@ -189,6 +189,8 @@ button.group-name:hover, .group-name.unread, .group-name[data-here] { color: var
 .header .meta { color: var(--faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 .header .spacer { flex: 1; }
 .header.flat { border-bottom: 0; }
+.channel-description { flex-shrink: 0; padding: 0 20px 12px; border-bottom: 1px solid var(--hairline); color: var(--muted); overflow-wrap: anywhere; }
+.channel-description span { margin-left: 12px; color: var(--dim); font-size: 11px; }
 
 /* --- tabs: plain text, the current one underlined. Under a flat header they carry its hairline. --- */
 .tabs { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0 18px; min-height: 34px; padding: 0 20px; border-bottom: 1px solid var(--hairline); }

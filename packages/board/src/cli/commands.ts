@@ -143,6 +143,7 @@ export const options = {
   'remove-app': { type: 'string', multiple: true, value: 'app', description: 'remove an app' },
   'remove-all-apps': { type: 'boolean', description: 'remove every app on the team' },
   'remove-everyone': { type: 'boolean', description: 'remove everyone' },
+  clear: { type: 'boolean', description: 'remove the channel description' },
   private: { type: 'boolean', description: 'closed to everyone but you, in the same write' },
   schema: { type: 'string', value: 'schema', description: 'the text is JSON for this schema, such as sandbox@1' },
   description: { type: 'string', value: 'text', description: 'what it holds, in a sentence' },
@@ -426,6 +427,19 @@ export const commands: readonly (CliCommand & { readonly group: (typeof groups)[
         examples: [
           { name: 'make a channel for alerts', value: 'channels create dev/alerts' },
           { name: 'one only you can see, until you grant others', value: 'channels create security --private' },
+        ],
+      },
+      {
+        name: 'describe',
+        description: 'set or clear a channel description on a local board (needs manage)',
+        arguments: [
+          { name: 'channel', required: true, description: 'its path, such as help/tools' },
+          { name: 'text', required: false, description: 'one line of up to 240 characters, or use --clear' },
+        ],
+        options: [option('clear')],
+        examples: [
+          { name: 'describe a channel', value: 'channels describe help/tools "Help with developer tools."' },
+          { name: 'clear its description', value: 'channels describe help/tools --clear' },
         ],
       },
       {

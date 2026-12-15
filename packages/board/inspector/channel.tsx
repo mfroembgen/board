@@ -9,7 +9,7 @@ import { FollowToggle } from './inbox.tsx'
 import { Messages, Pendings, type RowOptions } from './message.tsx'
 import { Mirror } from './mirror.tsx'
 import { useTypeToFocus } from './nav.tsx'
-import { byWritten, channelRows, channelThreads, filtering, lastOwn, listingOf, matches, mentionables, type State } from './store.ts'
+import { byWritten, channelRows, channelThreads, filtering, lastOwn, listingOf, matches, mentionables, nameOf, type State } from './store.ts'
 import { Header, type KnownLabels } from './ui.tsx'
 import { count } from './words.ts'
 
@@ -46,6 +46,7 @@ export function Channel(props: { channel: string; state: State; options: RowOpti
     <>
       <Header
         title={`#${channel}`}
+        flat={!!info?.description}
         meta={info?.threads !== undefined && info.messages !== undefined ? `${count(info.threads, 'thread')} · ${count(info.messages, 'message')}` : undefined}
         live={state.live}
         lead={props.lead}
@@ -54,6 +55,12 @@ export function Channel(props: { channel: string; state: State; options: RowOpti
         <FollowToggle what={{ channel }} state={state} />
         <FilterControls filters={props.filters} />
       </Header>
+      {info?.description && (
+        <div className="channel-description">
+          <bdi>{info.description.text}</bdi>
+          <span title={info.description.by.actor}>Set by <bdi>{nameOf(state, info.description.by.actor)}</bdi></span>
+        </div>
+      )}
       <FilterChips filter={filter} onChange={props.filters.setFilter} />
       <Feed scope={channel} first={roots[0]?.id ?? ''} last={`${newest}+${pending.length}`} older={() => board.loadOlder(channel)}>
         {roots.length === 0 && pending.length === 0 && (

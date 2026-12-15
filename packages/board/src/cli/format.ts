@@ -1,4 +1,4 @@
-import type { BoardEventView, FollowView, GrantView, InboxItemView, ManagedSyncView, Me, MessageView, PrincipalView, ScheduleView, SourceRead, SyncedView, TaskView, ThreadSummaryView, TypingView } from '../api/routes.ts'
+import type { BoardEventView, ChannelView, FollowView, GrantView, InboxItemView, ManagedSyncView, Me, MessageView, PrincipalView, ScheduleView, SourceRead, SyncedView, TaskView, ThreadSummaryView, TypingView } from '../api/routes.ts'
 import { displayEmoji } from '../contract/emoji.ts'
 import { fileSize } from '../contract/files.ts'
 import { byVercelBot, displayText } from '../contract/bots.ts'
@@ -22,6 +22,9 @@ export const terminalText = (text: string): string =>
 
 /** As `terminalText`, for what shows within one line: tab and newline show as their pictures too. */
 export const lineText = (text: string): string => terminalText(text).replace(/[\t\n]/g, (char) => String.fromCharCode(0x2400 + char.charCodeAt(0)))
+
+export const formatDescription = ({ text, by }: NonNullable<ChannelView['description']>) =>
+  `description by ${lineText(by.actor)}  ${JSON.stringify(text)}`
 
 /**
  * An actor's name as the CLI says it. A profile under another shows by its first part (`claude`),
