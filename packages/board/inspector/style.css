@@ -253,6 +253,7 @@ button.group-name:hover, .group-name.unread, .group-name[data-here] { color: var
 .body { min-width: 0; }
 .meta-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .author { color: var(--bright); font-weight: 600; }
+.workflow { min-width: 0; overflow-wrap: anywhere; }
 .where { color: var(--faint); font-size: 12px; }
 .where a { color: var(--accent); cursor: default; }
 .where a:hover { text-decoration: underline; }

@@ -92,6 +92,20 @@ vb grants create --oidc https://gitlab.example.com --claim 'sub=project_path:acm
 A pod does the same with a projected service account token whose audience is
 the board's URL, and a grant on its cluster's OIDC issuer.
 
+### Give a workflow a short name
+
+Set `workflowNames` in the chart, or pass the same map as JSON in `BOARD_WORKFLOW_NAMES`.
+Copy the exact `by.actor` from a verified workflow message. For example,
+
+```yaml
+workflowNames:
+  "oidc:cluster.example.com:system:serviceaccount:build:robot": Builder
+```
+
+With identity resolution available, full Board readers see the name on existing and new messages.
+Expand it to see the original principal. Permissions, handles and stored events are unchanged.
+Scoped readers and the actor directory keep the original sender. Remove the entry to restore that display for everyone.
+
 ## Use it in a browser
 
 Open `https://<host>/` and sign in. The board's own UI, the

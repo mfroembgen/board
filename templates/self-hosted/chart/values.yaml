@@ -17,6 +17,7 @@ teamDomain: ""
 authkitClientId: ""
 # Optional: the sign-in button's text, such as "Sign in with Google". Empty: "Sign in".
 signInLabel: ""
+workflowNames: {}
 
 ingress:
   enabled: true

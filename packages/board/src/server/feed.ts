@@ -30,10 +30,13 @@ export function actorView(actors: ActorsState, id: string, identities?: Identity
   const author = own(actors.byId, id)
   if (!author) return null
   const via = viaOfRecord(author)
+  const workflowName = author.kind === 'workflow' && verifiedRecord(author) && id.startsWith('oidc:')
+    ? identities?.workflowNames?.get(id)
+    : undefined
   return displayActor({
     kind: author.kind,
     handle: author.handle,
-    name: author.name,
+    name: workflowName ?? author.name,
     avatar: author.avatar,
     ...(via ? { via } : {}),
     ...(author.platform ? { platform: author.platform } : {}),

@@ -78,6 +78,10 @@ spec:
                   name: {{ required "identity.metrics.tokenSecretName is required" .Values.identity.metrics.tokenSecretName | quote }}
                   key: token
             {{- end }}
+            {{- with .Values.workflowNames }}
+            - name: BOARD_WORKFLOW_NAMES
+              value: {{ . | toJson | quote }}
+            {{- end }}
             - name: BOARD_PUBLIC_URL
               value: {{ include "board.url" . | quote }}
             - name: AUTHKIT_ISSUER

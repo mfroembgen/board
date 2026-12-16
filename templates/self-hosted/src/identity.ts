@@ -4,6 +4,25 @@ import { DatabaseSync } from 'node:sqlite'
 import * as boardLocal from '@vercel/board/backend-local'
 import { DIRECTORY_MAX_AGE, domainOf, gitlabDirectorySource, isGoogleSubject, readDirectory, type GitLabDirectory } from './directory.ts'
 
+export function workflowNamesFromEnv(raw?: string): ReadonlyMap<string, string> | undefined {
+  if (raw === undefined) return
+  const error = new Error('BOARD_WORKFLOW_NAMES must map full OIDC actor IDs to display names')
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    throw error
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw error
+  const names = new Map<string, string>()
+  for (const [id, name] of Object.entries(value)) {
+    if (!/^oidc:[^:\s]+:[^\s+\]]+$/.test(id) || typeof name !== 'string' || !name.trim() || name.length > 80 || /[\p{Cc}\p{Cf}]/u.test(name))
+      throw error
+    names.set(id, name.trim())
+  }
+  return names
+}
+
 const GOOGLE_PROOF_MAX_AGE = 30 * 24 * 60 * 60 * 1000
 const GOOGLE_PROOF_RENEWAL_WINDOW = 7 * 24 * 60 * 60 * 1000
 
@@ -281,7 +300,7 @@ export function createIdentityDb(options: IdentityOptions) {
         chatId: `gchat:user:users/${current.subject}`,
       } as const
     },
-    async snapshot(excluded?: ReadonlySet<string>) {
+    async snapshot(excluded?: ReadonlySet<string>, workflowNames?: ReadonlyMap<string, string>) {
       if (typeof boardLocal.IdentitySnapshot !== 'function') throw new Error('Identity linking needs a Board package built from the same checkout')
       await refresh()
       const at = now()
@@ -295,7 +314,7 @@ export function createIdentityDb(options: IdentityOptions) {
         for (const { id, canonical, handle } of linked.all(generated) as GitLabAccount[])
           entries.get(canonical)?.accounts.push({ id: `gitlab:user:${id}`, handle })
       }
-      return new boardLocal.IdentitySnapshot([...entries.values()])
+      return new boardLocal.IdentitySnapshot([...entries.values()], workflowNames)
     },
     async metrics() {
       await refresh()
