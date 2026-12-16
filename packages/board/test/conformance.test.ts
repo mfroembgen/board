@@ -667,19 +667,23 @@ describe('the conformance kit', () => {
     expect(asked.length).toBeGreaterThan(0)
   })
 
-  it("fails a board that gets tasks wrong: one that drops needs, one that ignores a lease, and one that shows a claim's token", async () => {
-    const failed = (report: Awaited<ReturnType<typeof conformance>>) => report.checks.filter((check) => check.group === 'tasks' && check.status === 'failed').map((check) => [check.name, check.detail])
-    /** A board in front of `fetch` that changes the JSON body of the requests `match` picks. */
-    const rewriting = (fetch: Fetch, match: (method: string, path: string) => boolean, change: (body: Record<string, unknown>) => void): Fetch => async (request) => {
-      if (!match(request.method, new URL(request.url).pathname)) return fetch(request)
-      const body = (await request.json()) as Record<string, unknown>
-      change(body)
-      return fetch(new Request(request, { body: JSON.stringify(body) }))
-    }
+  /** The `tasks` checks a board failed, each with what the kit said of it. */
+  const tasksFailed = (report: Awaited<ReturnType<typeof conformance>>) => report.checks.filter((check) => check.group === 'tasks' && check.status === 'failed').map((check) => [check.name, check.detail])
+  /** A board in front of `fetch` that changes the JSON body of the requests `match` picks. */
+  const rewriting = (fetch: Fetch, match: (method: string, path: string) => boolean, change: (body: Record<string, unknown>) => void): Fetch => async (request) => {
+    if (!match(request.method, new URL(request.url).pathname)) return fetch(request)
+    const body = (await request.json()) as Record<string, unknown>
+    change(body)
+    return fetch(new Request(request, { body: JSON.stringify(body) }))
+  }
+
+  // Boards that get tasks wrong, one test each: the kit waits a few seconds for what a board never does before it
+  // says so, and a board that fails several checks waits that long for each.
+  it('fails a board that drops what a task needs, so one that needs another is ready at once', async () => {
     // A board that hasn't built dependencies: a task that needs another is ready at once.
     const flat = testBoard({ scheduler: fakeQueue().scheduler })
     const noNeeds = rewriting(flat.fetch, (method, path) => method === 'POST' && path.endsWith('/tasks'), (body) => delete body.needs)
-    expect(failed(await conformance(await clientOf(noNeeds)))).toEqual([
+    expect(tasksFailed(await conformance(await clientOf(noNeeds)))).toEqual([
       ['holds a task until the tasks it needs complete, which a failed or canceled one never does', 'a task that needs one that has not completed: expected "waiting", got "ready"'],
       ['refuses a prerequisite that was canceled, which can never complete, and takes one that failed', 'a task that needs a canceled one: expected 400 invalid_needs, and it succeeded'],
       ['lists the tasks that wait for one in the channel a list names, or its subtree, and no other', expect.stringMatching(/^what the task in the channel needs: expected \["\d+"\], got \[\]$/)],
@@ -694,6 +698,9 @@ describe('the conformance kit', () => {
       [TASK_WHO, 'who set what a task made waiting waits for, by actor: expected "vercel:user:u_julian", got undefined'],
       ['shows a feed that filters on board.task=ready a task becoming ready and being claimed, and never a token', 'the feed should show the task become ready, within a few seconds'],
     ])
+  }, 60_000)
+
+  it('fails a board that ignores latest in a list of tasks, and lists the first made', async () => {
     // One that ignores latest: it lists the first made, as without it.
     const first = testBoard({ scheduler: fakeQueue().scheduler })
     const noLatest: Fetch = async (request) => {
@@ -702,15 +709,21 @@ describe('the conformance kit', () => {
       url.searchParams.delete('latest')
       return first.fetch(new Request(url, request))
     }
-    expect(failed(await conformance(await clientOf(noLatest)))).toEqual([
+    expect(tasksFailed(await conformance(await clientOf(noLatest)))).toEqual([
       ['lists the last active tasks with latest, wherever they come in the order they were made', 'with latest, the tasks should list the latest active last, within a few seconds'],
     ])
+  }, 60_000)
+
+  it('fails a board that gives every claim its own lease, whatever the claim asked for', async () => {
     // One that gives every claim its own default lease, whatever it asked for.
     const fixed = testBoard({ scheduler: fakeQueue().scheduler })
     const noLease = rewriting(fixed.fetch, (method, path) => method === 'POST' && /\/tasks\/[^/]+\/(claim|renew)$/.test(path), (body) => delete body.lease)
-    expect(failed(await conformance(await clientOf(noLease)))).toMatchObject([
+    expect(tasksFailed(await conformance(await clientOf(noLease)))).toMatchObject([
       ['gives a claim the lease it asks for, up to 5 minutes, and says when it ends', expect.stringMatching(/^a claim that asks for 300 seconds should end in 300, got /)],
     ])
+  }, 60_000)
+
+  it("fails a board that shows a claim's token to whoever reads the task", async () => {
     // One that shows a claim's token to whoever reads the task: its thread carries what the claim answered.
     const leaky = testBoard({ scheduler: fakeQueue().scheduler })
     const tokens = new Map<string, string>()
@@ -724,7 +737,7 @@ describe('the conformance kit', () => {
       if (read !== undefined && body.message?.task?.claim && tokens.has(read)) body.message.task.claim.token = tokens.get(read)
       return Response.json(body, { status: response.status })
     }
-    expect(failed(await conformance(await clientOf(showing)))).toEqual([
+    expect(tasksFailed(await conformance(await clientOf(showing)))).toEqual([
       ['gives a task to one of the claims that race for it, and takes its result', "a task's thread shouldn't show its claim's token"],
     ])
     // A board that takes a write under board. can't be played here: the handle the kit runs through
