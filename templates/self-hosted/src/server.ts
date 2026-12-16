@@ -1,5 +1,6 @@
 import { serve } from 'srvx'
 import { createApp, type AppOptions } from './app.ts'
+import { workflowNamesFromEnv } from './identity.ts'
 import { notifyFromEnv } from './notify.ts'
 import { syncFromEnv } from './sync.ts'
 
@@ -19,6 +20,7 @@ const identity: AppOptions['identity'] = BOARD_GITLAB_DIRECTORY_FILE || googleLi
 
 const app = createApp({
   url: env('BOARD_PUBLIC_URL'),
+  workflowNames: workflowNamesFromEnv(process.env.BOARD_WORKFLOW_NAMES),
   dir: env('BOARD_DIR', '.board'),
   people: { issuer: env('AUTHKIT_ISSUER'), domain: env('TEAM_DOMAIN') },
   browser: { clientId: process.env.AUTHKIT_CLIENT_ID || undefined, label: process.env.SIGN_IN_LABEL || undefined },

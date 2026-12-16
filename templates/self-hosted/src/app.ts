@@ -2,7 +2,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { board } from '@vercel/board'
 import { oidcTokens, type OidcTokensOptions } from '@vercel/board/access'
-import { local } from '@vercel/board/backend-local'
+import * as boardLocal from '@vercel/board/backend-local'
 import { decodeJwt } from 'jose'
 import { browser, type BrowserOptions } from './browser.ts'
 import { createIdentityDb } from './identity.ts'
@@ -23,6 +23,7 @@ export type AppOptions = {
   browser?: Pick<BrowserOptions, 'clientId' | 'label'>
   sync?: SyncOptions
   notify?: NotifyTarget[]
+  workflowNames?: ReadonlyMap<string, string> | undefined
   identityMetricsToken?: string
   identity?: {
     directoryFile?: string
@@ -88,7 +89,11 @@ export function createApp(options: AppOptions) {
       return false
     }
   })
-  const resolve = identities && (() => identities.snapshot(unresolved))
+  const { workflowNames } = options
+  const fixed = !identities && workflowNames?.size ? new boardLocal.IdentitySnapshot([], workflowNames) : undefined
+  const resolve = identities
+    ? () => identities.snapshot(unresolved, workflowNames)
+    : fixed && (() => fixed)
   const people = authkitPeople({ ...options.people, audience: options.url, ...(observe ? { observe } : {}) })
   // CI jobs and pods: OIDC tokens for the board's URL from an issuer a grant names, with what that grant gives.
   const machines = oidcTokens(options.machines)
@@ -99,7 +104,7 @@ export function createApp(options: AppOptions) {
     return thread.message
   }
   const team = board({
-    backend: local({ ...(dir !== null ? { dir } : { memory: true }), identities: resolve }),
+    backend: boardLocal.local({ ...(dir !== null ? { dir } : { memory: true }), identities: resolve }),
     url: options.url,
     basePath,
     authenticate: async (request) => (await people.authenticate(request)) ?? (await machines(request)),

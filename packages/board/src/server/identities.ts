@@ -16,7 +16,10 @@ export type LinkedPerson = {
 export class IdentitySnapshot {
   private readonly byId = new Map<string, LinkedPerson>()
 
-  constructor(people: readonly LinkedPerson[]) {
+  readonly workflowNames: ReadonlyMap<string, string> | undefined
+
+  constructor(people: readonly LinkedPerson[], workflowNames?: ReadonlyMap<string, string>) {
+    this.workflowNames = workflowNames
     for (const person of people) {
       if (!person.accounts.length) continue
       this.byId.set(person.actor.id, person)

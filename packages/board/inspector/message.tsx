@@ -398,9 +398,14 @@ export function MessageRow({ m, options, continued = false }: { m: MessageView; 
         <div className="body">
           {!continued && (
             <div className="meta-line">
-              <span className="author" {...nativeMenu}>
-                {name}
-              </span>
+              {m.author?.kind === 'workflow' && m.author.verified && m.by.actor.startsWith('oidc:') && m.author.name !== m.author.handle ? (
+                <details className="workflow" onClick={(event) => event.stopPropagation()}>
+                  <summary className="author" {...nativeMenu}>{name}</summary>
+                  <code>{m.by.actor}</code>
+                </details>
+              ) : (
+                <span className="author" {...nativeMenu}>{name}</span>
+              )}
               {options.context?.(m)}
               <Ago iso={m.createdAt} />
               {m.noSync && <span className="badge">Board only</span>}

@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { inspect } from 'node:util'
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose'
 import { createApp, type AppOptions } from '../src/app.ts'
+import { workflowNamesFromEnv } from '../src/identity.ts'
 import { notifyFromEnv } from '../src/notify.ts'
 import { eventually } from './sync-board.ts'
 
@@ -89,6 +90,40 @@ test('a CI job gets only what a grant gives it', async () => {
   assert.equal(messages[0]?.text, 'built')
   assert.equal((await call(job, 'POST', '/messages', { channel: 'ci/board', text: 'more' })).status, 403)
 })
+
+for (const linked of [false, true]) {
+  test(`a configured workflow name preserves the verified handle, principal and grants (${linked ? 'linked' : 'standalone'})`, async () => {
+    const subject = 'system:serviceaccount:build:robot'
+    const id = `oidc:gitlab.test:${subject}`
+    const names = workflowNamesFromEnv(JSON.stringify({ [id]: 'Builder' }))
+    const { fetch } = createApp({ ...options, workflowNames: names, ...(linked ? { identity: {} } : {}) })
+    const send = (token: string, path: string, body?: unknown) => fetch(new Request(URL_ + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    }))
+    const ada = await authkit.sign({ sub: 'user_ada' })
+    const job = await gitlab.sign({ sub: subject })
+    const other = await gitlab.sign({ sub: subject + '-test' })
+    const grant = await send(ada, '/grants', {
+      principals: [{ kind: 'oidc', issuer: GITLAB, claims: { sub: 'system:serviceaccount:build:*' } }],
+      can: { builds: ['post', 'read'] },
+    })
+    assert.equal(grant.status, 200, await grant.clone().text())
+    for (const token of [job, other])
+      assert.equal((await send(token, '/messages', { channel: 'builds', text: 'built' })).status, 201)
+    const { messages } = await (await send(ada, '/messages?channel=builds')).json()
+    const by = (actor: string) => messages.find((m: { by: { actor: string } }) => m.by.actor === actor)
+    assert.equal(by(id).author.name, 'Builder')
+    assert.equal(by(id).author.handle, subject)
+    assert.equal(by(id).author.verified, true)
+    assert.equal(by(id).by.principal, id)
+    assert.equal(by(id + '-test').author.name, subject + '-test')
+    const scoped = await (await send(job, '/messages?channel=builds')).json()
+    assert.equal(scoped.messages.find((m: { by: { actor: string } }) => m.by.actor === id).author.name, subject)
+    assert.equal((await send(job, '/messages', { channel: 'general', text: 'no' })).status, 403)
+  })
+}
 
 test('notification config rejects missing or unsafe target settings without exposing the URL', () => {
   assert.throws(() => notifyFromEnv({ BOARD_NOTIFY_URL: 'https://webhook.test/test-token' }),
