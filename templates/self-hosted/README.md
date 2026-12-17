@@ -150,6 +150,7 @@ never reach the inbox.
 | `GOOGLE_CHAT_PROJECT_NUMBER` | Required with it: the number of the Chat app's Google Cloud project |
 | `GOOGLE_CHAT_BOT_USER_ID` | Optional. The app's own `users/<id>` name. Without it, every bot's message counts as its own and is skipped |
 | `GOOGLE_CHAT_SPACES` | `spaces/<id>=<channel>` pairs, comma-separated: the spaces the board syncs, and their channels. A space it doesn't name stays off the board and out of the inbox |
+| `GOOGLE_CHAT_THREAD_SPACES` | Optional. A comma-separated subset of the space IDs in `GOOGLE_CHAT_SPACES` where new Board posts can start threads. Empty by default |
 | `BOARD_TRIAGE_CHANNEL` | Optional. Enables triage and names its announcements channel |
 
 **GitLab.** Point a group or project webhook at `/webhooks/gitlab` with the
@@ -244,6 +245,36 @@ mirrored or someone linked by hand included. Direct messages
 to the app are answered and never stored. The board takes only what reaches
 the add-on endpoint: messages that mention the app, and interactions with it.
 It takes no Workspace Events and needs no domain-wide delegation.
+
+To start threads from Board, opt in each named Chat space separately.
+For example, set `GOOGLE_CHAT_SPACES=spaces/AAAA=support,spaces/BBBB=support`
+and `GOOGLE_CHAT_THREAD_SPACES=spaces/AAAA`, or use these Helm values.
+
+```yaml
+sync:
+  gchat:
+    spaces:
+      spaces/AAAA: support
+      spaces/BBBB: support
+    threadSpaces: [spaces/AAAA]
+```
+
+New posts and tasks written on Board in `support` start threads in
+`spaces/AAAA` only. Everyone in that Chat space can read the posted text.
+Tasks include a link back to Board. Imported posts, triage announcements
+and posts marked `noSync` stay out. Board sends replies to the thread
+Google returned. If the thread disappears, delivery fails. To send a
+reply back to Board, mention the Chat app in the thread.
+
+If a reply arrives before Board records the Chat thread, the app's
+thread key tells Board to wait for the receipt. Without the key, an
+early reply can create a separate Board post. After a restart, the
+next Board write resumes pending sends. If the receipt is still missing
+after ten import attempts, [later replies in that Chat thread stop
+syncing](../../SPEC.md#dead-letters). Continue on the original Board task.
+
+Removing a space from `threadSpaces` stops new threads. Remove the space
+from `spaces` to stop replies too.
 
 People who reply on Board appear by their AuthKit display name, or by their
 handle if AuthKit omits the name. An active GitLab link adds a profile link

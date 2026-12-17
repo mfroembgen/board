@@ -10,8 +10,8 @@ import { after, mock, test } from 'node:test'
 import type { MessageView } from '@vercel/board'
 import { exportJWK, importPKCS8, SignJWT } from 'jose'
 import { createIdentityDb } from '../src/identity.ts'
-import type { SyncOptions } from '../src/sync.ts'
-import { asAda, board, channel, eventually, inbox, read, recordLegacyLink, URL_, type App } from './sync-board.ts'
+import { syncFromEnv, type SyncOptions } from '../src/sync.ts'
+import { asAda, board, channel, eventually, inbox, read, recordLegacyLink, thread, until, URL_, type App } from './sync-board.ts'
 
 const PROJECT_NUMBER = '123456789'
 const ADD_ON = `service-${PROJECT_NUMBER}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com`
@@ -35,14 +35,21 @@ const answers: Record<string, unknown> = {
   'https://www.googleapis.com/service_accounts/v1/metadata/x509/chat@system.gserviceaccount.com': { chat: cert },
   'https://www.googleapis.com/oauth2/v1/certs': { google: cert },
 }
-const posted: unknown[] = []
+const posted: { url: URL; body: { text: string; thread?: { name?: string; threadKey?: string } } }[] = []
+const createResponses: Response[] = []
 const answer = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(input instanceof Request ? input.url : input)
   if (url.href === 'https://oauth2.googleapis.com/token')
     return Response.json({ access_token: 'fixture-access-token', expires_in: 3600, token_type: 'Bearer' })
-  if (url.origin === 'https://chat.googleapis.com' && url.pathname === '/v1/spaces/AAAA/messages' && init?.method === 'POST') {
-    posted.push(JSON.parse(String(init.body)))
-    return Response.json({ name: 'spaces/AAAA/messages/reply1' })
+  const space = url.pathname.match(/^\/v1\/(spaces\/[\w-]+)\/messages$/)?.[1]
+  if (url.origin === 'https://chat.googleapis.com' && space && init?.method === 'POST') {
+    const body = JSON.parse(String(init.body))
+    posted.push({ url, body })
+    const id = body.thread?.name ? url.searchParams.get('requestId') ?? 'reply' : 'm1'
+    return createResponses.shift() ?? Response.json({
+      name: `${space}/messages/m1.${id}`,
+      thread: body.thread?.name ? body.thread : { name: `${space}/threads/t1` },
+    })
   }
   const found = answers[url.href]
   return found ? Response.json(found) : new Response('not found', { status: 404 })
@@ -103,6 +110,119 @@ const hook = (app: App, body: unknown, authorization?: string) =>
     headers: { 'content-type': 'application/json', ...(authorization ? { authorization } : {}) },
     body: JSON.stringify(body),
   }))
+
+const threadEnv = {
+  GOOGLE_CHAT_CREDENTIALS: JSON.stringify(gchatSync!.credentials),
+  GOOGLE_CHAT_PROJECT_NUMBER: PROJECT_NUMBER,
+  GOOGLE_CHAT_BOT_USER_ID: 'users/1',
+  GOOGLE_CHAT_SPACES: 'spaces/AAAA=support,spaces/BBBB=support',
+  GOOGLE_CHAT_THREAD_SPACES: 'spaces/AAAA',
+}
+
+test('a board task starts one Chat thread for Board replies and signed add-on messages', async () => {
+  const app = board(syncFromEnv(threadEnv))
+  const at = posted.length
+  const task = { id: 'check-export', channel: 'support', text: 'Check the export' }
+  const created = await asAda(app, 'POST', '/tasks', task)
+  assert.ok(created.ok)
+  const { task: root } = (await created.json()) as { task: MessageView }
+  assert.ok((await asAda(app, 'POST', '/tasks', task)).ok)
+  const first = await eventually(async () => posted[at])
+  assert.equal(first.url.pathname, '/v1/spaces/AAAA/messages')
+  assert.ok(first.url.searchParams.get('requestId'))
+  assert.match(first.body.text, /Check the export/)
+  assert.ok(first.body.text.includes(`https://board.test/?thread=${root.id}`))
+  assert.ok(first.body.thread?.threadKey)
+  assert.equal(first.body.thread.name, undefined)
+  assert.equal(first.url.searchParams.get('messageReplyOption'), 'REPLY_MESSAGE_OR_FAIL')
+
+  assert.ok((await asAda(app, 'POST', '/messages', { re: root.id, text: 'I can check' })).ok)
+  const reply = await eventually(async () => posted[at + 1])
+  assert.equal(reply.body.thread?.name, 'spaces/AAAA/threads/t1')
+  assert.match(reply.body.text, /I can check/)
+  assert.equal(reply.url.searchParams.get('messageReplyOption'), 'REPLY_MESSAGE_OR_FAIL')
+  assert.ok(reply.url.searchParams.get('requestId'))
+  assert.notEqual(reply.url.searchParams.get('requestId'), first.url.searchParams.get('requestId'))
+
+  const event = chatEvent()
+  event.chat.messagePayload.message.name = 'spaces/AAAA/messages/m1.reply2'
+  Object.assign(event.chat.messagePayload.message.thread, { threadKey: first.body.thread.threadKey })
+  event.chat.messagePayload.message.text = 'Please try again'
+  const auth = `Bearer ${await token()}`
+  for (let n = 0; n < 2; n++) assert.equal((await hook(app, event, auth)).status, 200)
+  const thread = await until(app, root.id, (found) => found.replies.some((reply) => reply.text === 'Please try again'))
+  assert.deepEqual(thread.replies.map((reply) => reply.text), ['I can check', 'Please try again'])
+  const roots = (await channel(app, 'support')).filter((message) => message.re === null)
+  assert.deepEqual(roots.map((message) => message.id), [root.id])
+  assert.ok(!JSON.stringify(await inbox(app, 'gchat')).includes(first.body.thread.threadKey))
+  assert.equal(posted.length, at + 2)
+})
+
+test('only local posts to the configured channel start threads', async () => {
+  assert.throws(() => board(syncFromEnv({ ...threadEnv, GOOGLE_CHAT_THREAD_SPACES: 'spaces/CCCC' })), /GOOGLE_CHAT_THREAD_SPACES/)
+  const app = board(syncFromEnv(threadEnv))
+  const at = posted.length
+  const event = chatEvent({ space: { name: 'spaces/BBBB', type: 'ROOM' } })
+  event.chat.messagePayload.message.name = 'spaces/BBBB/messages/m2.m2'
+  event.chat.messagePayload.message.thread.name = 'spaces/BBBB/threads/t2'
+  assert.equal((await hook(app, event, `Bearer ${await token()}`)).status, 200)
+  await eventually(async () => (await channel(app, 'support'))[0])
+  assert.ok((await asAda(app, 'POST', '/messages', { channel: 'other', text: 'Another channel' })).ok)
+  assert.ok((await asAda(app, 'POST', '/messages', { channel: 'support', text: 'Board only', noSync: true })).ok)
+  assert.ok((await asAda(app, 'POST', '/messages', { channel: 'support', text: 'Export restored' })).ok)
+  const first = await eventually(async () => posted[at])
+  assert.match(first.body.text, /Export restored/)
+  assert.equal(first.url.pathname, '/v1/spaces/AAAA/messages')
+})
+
+test('an early Chat reply waits for a lost start receipt and backfilled replies have separate request IDs', async () => {
+  const app = board(syncFromEnv(threadEnv))
+  const at = posted.length
+  createResponses.push(new Response('unavailable', { status: 503 }))
+  const response = await asAda(app, 'POST', '/messages', { channel: 'support', text: 'Check the backup' })
+  const { message } = (await response.json()) as { message: MessageView }
+  const first = await eventually(async () => posted[at])
+  const event = chatEvent()
+  event.chat.messagePayload.message.name = 'spaces/AAAA/messages/m1.early'
+  assert.ok(first.body.thread?.threadKey)
+  Object.assign(event.chat.messagePayload.message.thread, { threadKey: first.body.thread.threadKey })
+  event.chat.messagePayload.message.text = 'Already on it'
+  assert.equal((await hook(app, event, `Bearer ${await token()}`)).status, 200)
+  const other = chatEvent()
+  other.chat.messagePayload.message.name = 'spaces/AAAA/messages/t2.other'
+  other.chat.messagePayload.message.thread.name = 'spaces/AAAA/threads/t2'
+  assert.equal((await hook(app, other, `Bearer ${await token()}`)).status, 200)
+  await eventually(async () => (await channel(app, 'support')).find((m) => m.text === other.chat.messagePayload.message.text))
+  for (const text of ['The file is missing', 'Try yesterday']) {
+    assert.ok((await asAda(app, 'POST', '/messages', { re: message.id, text })).ok)
+  }
+
+  await eventually(async () => posted[at + 3], 15000)
+  const [retry, one, two] = posted.slice(at + 1)
+  assert.ok(retry && one && two)
+  assert.equal(retry.body.thread?.threadKey, first.body.thread.threadKey)
+  assert.equal(retry.url.searchParams.get('requestId'), first.url.searchParams.get('requestId'))
+  const ids = [retry, one, two].map((post) => post.url.searchParams.get('requestId'))
+  assert.ok(ids.every(Boolean))
+  assert.equal(new Set(ids).size, 3)
+  for (const reply of [one, two]) assert.equal(reply.body.thread?.name, 'spaces/AAAA/threads/t1')
+  await eventually(async () => (await thread(app, message.id)).replies.find((reply) => reply.text === 'Already on it'), 15000)
+  assert.equal(posted.length, at + 4)
+})
+
+test('a space mapping alone cannot start a thread, even with a pending channel delivery', async () => {
+  const app = board({ gchat: gchatSync })
+  const at = posted.length
+  const response = await asAda(app, 'POST', '/messages', { channel: 'support', text: 'Board only' })
+  const { message } = (await response.json()) as { message: MessageView }
+  const link = { kind: 'thread', message: message.id, target: 'gchat:spaces/AAAA', targetKind: 'channel', cause: 'request' }
+  assert.equal((await asAda(app, 'POST', '/sync/receipts', link)).status, 200)
+  await eventually(async () => {
+    const metrics = await (await app(new Request('https://board.test/metrics'))).text()
+    return metrics.includes('board_sync_dropped_total{entry="gchat",reason="excluded_target"} 1') ? true : undefined
+  })
+  assert.equal(posted.length, at)
+})
 
 test('a Google Chat message signed for the board by its own add-on lands in its space channel, without its credentials', async () => {
   const app = board({ gchat: gchatSync })
@@ -197,7 +317,7 @@ test('verified Google Chat links leave imported text and outbound payloads ident
     const at = posted.length
     const reply = await asAda(app, 'POST', '/messages', { re: message.id, text: `Thanks @[gchat:user:users/7] and @[${ADA}]` })
     assert.equal(reply.status, 201)
-    return { imported: message.text, outbound: await eventually(async () => posted[at]) }
+    return { imported: message.text, outbound: await eventually(async () => posted[at]?.body) }
   }
 
   const disabled = await evidence(false)
