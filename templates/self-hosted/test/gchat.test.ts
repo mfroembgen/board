@@ -131,7 +131,7 @@ test('a board task starts one Chat thread for Board replies and signed add-on me
   assert.equal(first.url.pathname, '/v1/spaces/AAAA/messages')
   assert.ok(first.url.searchParams.get('requestId'))
   assert.match(first.body.text, /Check the export/)
-  assert.ok(first.body.text.includes(`https://board.test/?thread=${root.id}`))
+  assert.equal(first.body.text.split('\n').at(-1), `https://board.test/?thread=${root.id}`)
   assert.ok(first.body.thread?.threadKey)
   assert.equal(first.body.thread.name, undefined)
   assert.equal(first.url.searchParams.get('messageReplyOption'), 'REPLY_MESSAGE_OR_FAIL')
