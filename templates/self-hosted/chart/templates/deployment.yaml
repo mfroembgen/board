@@ -129,6 +129,10 @@ spec:
             - name: GOOGLE_CHAT_SPACES
               value: {{ include "board.spaces" . | quote }}
             {{- end }}
+            {{- with .Values.sync.gchat.threadSpaces }}
+            - name: GOOGLE_CHAT_THREAD_SPACES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- $notify := .Values.notify | default dict }}
             {{- if and $notify.urlSecretName (not $notify.targets) }}
             {{- fail "notify.urlSecretName was replaced by notify.targets.<name>.urlSecretName" }}

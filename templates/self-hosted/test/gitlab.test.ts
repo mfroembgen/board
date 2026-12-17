@@ -392,7 +392,7 @@ test('a new thread from GitLab is labelled for triage and announced', async () =
   })
   assert.equal(root.labels.status, 'triage')
   const announced = await eventually(async () => (await channel(app, 'triage'))[0])
-  assert.equal(announced.text, `${PROJECT_CHANNEL} #${root.id}: MR !7: Ship the export page`)
+  assert.partialDeepStrictEqual(announced, { text: `${PROJECT_CHANNEL} #${root.id}: MR !7: Ship the export page`, noSync: true })
   assert.equal((await channel(app, 'gitlab/notes')).find((message) => message.id === own.id)?.labels.status, undefined)
 })
 

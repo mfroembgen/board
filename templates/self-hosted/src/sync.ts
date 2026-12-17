@@ -69,6 +69,7 @@ export function syncFromEnv(env: Env): SyncOptions {
       projectNumber: gchat.GOOGLE_CHAT_PROJECT_NUMBER!,
       ...(env.GOOGLE_CHAT_BOT_USER_ID ? { botUserId: env.GOOGLE_CHAT_BOT_USER_ID } : {}),
       channelsBySpace: spaceMap(env.GOOGLE_CHAT_SPACES),
+      threadSpaces: list(env.GOOGLE_CHAT_THREAD_SPACES),
     }
   }
   if (env.BOARD_TRIAGE_CHANNEL) options.triageChannel = env.BOARD_TRIAGE_CHANNEL
@@ -89,7 +90,7 @@ export function triage(channel: string): Watcher {
       const message = event.message
       if (event.type !== 'message.posted' || !message || message.re !== null) return
       await board.label(message.id, { set: { status: 'triage' } })
-      await board.post(channel, `${message.channel} #${message.id}: ${message.text.split('\n')[0]}`)
+      await board.post(channel, { text: `${message.channel} #${message.id}: ${message.text.split('\n')[0]}`, noSync: true })
     },
   }
 }
