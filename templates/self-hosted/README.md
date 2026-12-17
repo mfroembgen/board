@@ -530,6 +530,14 @@ root and writes only to `/data` and `/tmp`. The Ingress has no `tls` block:
 terminate TLS for `host` in the controller or the load balancer, since
 `https://<host>/api/board` is every token's audience.
 
+To ship a patch after the image tag is taken, run **Self-hosted board** on
+`main` with both `publish` and `fork_build` checked. The image and chart use
+`<version>-fork.<run number>`, for example `0.87.1-fork.42`. Pass that exact
+version to Helm and pin it in dependency updates. SemVer ranks it below
+the original release, so an automatic upgrade can undo the patch.
+Rerunning the same workflow run keeps the version. The upstream tag and
+the CLI release stay unchanged.
+
 GHCR makes a newly published package private, also from a public repository.
 After the first release, set both `board` and `charts/board` to public in the
 packages' settings, and check an anonymous `docker pull` and `helm pull` before
