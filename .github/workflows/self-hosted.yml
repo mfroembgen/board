@@ -20,6 +20,10 @@ on:
         description: Publish the image, chart and CLI after all checks pass without replacing an image tag
         type: boolean
         default: false
+      fork_build:
+        description: Use a new fork version for the image and chart and leave the CLI release alone
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -177,7 +181,8 @@ jobs:
       contents: write
       packages: write
     env:
-      VERSION: ${{ needs.verify.outputs.version }}
+      PACKAGE_VERSION: ${{ needs.verify.outputs.version }}
+      VERSION: ${{ inputs.fork_build && format('{0}-fork.{1}', needs.verify.outputs.version, github.run_number) || needs.verify.outputs.version }}
       TAG: "@vercel/board@${{ needs.verify.outputs.version }}"
     steps:
       # The `if` above compares case-insensitively, so `refs/heads/Main` would pass it; this doesn't.
@@ -203,8 +208,8 @@ jobs:
       - name: Check the CLI before publishing anything
         run: |
           mkdir "$RUNNER_TEMP/cli-check"
-          tar -xzf "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz" -C "$RUNNER_TEMP/cli-check"
-          test "$(jq -r .version "$RUNNER_TEMP/cli-check/package/package.json")" = "$VERSION"
+          tar -xzf "$RUNNER_TEMP/cli/vercel-board-$PACKAGE_VERSION.tgz" -C "$RUNNER_TEMP/cli-check"
+          test "$(jq -r .version "$RUNNER_TEMP/cli-check/package/package.json")" = "$PACKAGE_VERSION"
           grep -rqF BOARD_TOKEN_COMMAND "$RUNNER_TEMP/cli-check/package/dist"
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Verify upstream tag
@@ -280,7 +285,7 @@ jobs:
           printf 'image=%s\nchart=%s\n' "$image_action" "$chart_action" >> "$GITHUB_OUTPUT"
       - name: Stage the verified package for the image
         if: steps.published.outputs.image == 'push'
-        run: cp "$RUNNER_TEMP/cli/vercel-board-$VERSION.tgz" board-package.tgz
+        run: cp "$RUNNER_TEMP/cli/vercel-board-$PACKAGE_VERSION.tgz" board-package.tgz
       - name: Publish image
         if: steps.published.outputs.image == 'push'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -301,11 +306,12 @@ jobs:
           DIGEST="$(docker buildx imagetools inspect "ghcr.io/mfroembgen/board:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           export DIGEST
-          yq -i '.image.publishedDigest = strenv(DIGEST) | .image.publishedImage = .image.repository + ":" + .image.tag' chart/values.yaml
+          yq -i '.image.tag = strenv(VERSION) | .image.publishedDigest = strenv(DIGEST) | .image.publishedImage = .image.repository + ":" + .image.tag' chart/values.yaml
           yq -i '.annotations["org.opencontainers.image.revision"] = strenv(GITHUB_SHA)' chart/Chart.yaml
-          helm package chart --destination /tmp/charts
+          helm package chart --version "$VERSION" --app-version "$VERSION" --destination /tmp/charts
           helm push "/tmp/charts/board-$VERSION.tgz" oci://ghcr.io/mfroembgen/charts
       - name: Attach the CLI, then write the notes and publish the release
+        if: ${{ !inputs.fork_build }}
         env:
           UPSTREAM_SHA: ${{ steps.source.outputs.upstream_sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -350,6 +356,7 @@ jobs:
           fi
 
   check-cli:
+    if: ${{ !inputs.fork_build }}
     needs: [verify, release]
     runs-on: ubuntu-24.04
     permissions: {}
