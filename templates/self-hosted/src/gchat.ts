@@ -139,7 +139,7 @@ export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops
       if (message.re !== null || !message.task) return text
       const url = new URL('/', endpointUrl)
       url.searchParams.set('thread', message.id)
-      return `${text}\n\n[View task on Board](${url.href})`
+      return `${text}\n\n${url.href}`
     }
     return adapter.boardThread.run(delivery, () => sync.deliver({ render }))
   }
