@@ -7,6 +7,12 @@ import { BOARD_URL, personToken, testBoard } from './harness.ts'
 // keeps is what a person at it sees, and what it wrote is what the board says afterwards.
 
 const team = testBoard()
+const tab = new EventTarget()
+const waiting = new Map<AbortSignal, string>()
+function focusTab(focused: boolean) {
+  Object.assign(document, { hasFocus: () => focused })
+  tab.dispatchEvent(new Event(focused ? 'focus' : 'blur'))
+}
 const JULIAN = 'vercel:user:u_julian'
 const CLAUDE = `${JULIAN}+claude`
 
@@ -29,7 +35,7 @@ beforeAll(async () => {
   vi.stubGlobal('document', { querySelector: () => null, visibilityState: 'visible' })
   vi.stubGlobal('location', { origin: 'http://127.0.0.1:4747' })
   vi.stubGlobal('requestAnimationFrame', (run: () => void) => setTimeout(run, 0))
-  vi.stubGlobal('addEventListener', () => {})
+  vi.stubGlobal('addEventListener', tab.addEventListener.bind(tab))
   // The proxy: the board's API under /board, with the credentials of whoever runs the inspector.
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init)
@@ -44,7 +50,9 @@ beforeAll(async () => {
     }
     headers.set('authorization', `Bearer ${token}`)
     const body = request.method === 'GET' ? undefined : await request.arrayBuffer()
-    return team.fetch(new Request(`${BOARD_URL}${path}${url.search}`, { method: request.method, headers, ...(body?.byteLength ? { body } : {}), signal: request.signal }))
+    const forwarded = new Request(`${BOARD_URL}${path}${url.search}`, { method: request.method, headers, ...(body?.byteLength ? { body } : {}), signal: request.signal })
+    if (Number(url.searchParams.get('wait')) > 0) waiting.set(request.signal, path)
+    return team.fetch(forwarded).finally(() => waiting.delete(request.signal))
   })
   ada = await handle('u_ada')
   elsewhere = await handle('u_julian')
@@ -94,8 +102,17 @@ describe("the inspector's inbox", () => {
     // The board's, not this browser's: the CLI lists the same.
     expect((await elsewhere.inbox.items({ unread: true })).items.map((item) => item.thread)).toEqual([incident!.thread])
 
-    // Read from another tab: this one's dot goes without a reload.
+    // A background tab, even if still visible, frees two connections but keeps listening
+    // for mentions. A read in another tab clears its dot on return even if nobody posts again.
+    const listening = () => [...waiting.values()].sort()
+    const visible = ['/events', '/me/inbox/events', '/typing']
+    await vi.waitFor(() => expect(listening()).toEqual(visible))
+    focusTab(false)
+    await vi.waitFor(() => expect(listening()).toEqual(['/events']))
     await elsewhere.inbox.mark(incident!.thread)
+    focusTab(true)
+    focusTab(true)
+    await vi.waitFor(() => expect(listening()).toEqual(visible))
     await vi.waitFor(() => expect(unread()).toEqual({ total: 0, channels: [] }))
     // And unread again from the row's menu.
     expect(await page.markUnread(incident!.thread)).toBe(true)

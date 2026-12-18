@@ -93,8 +93,8 @@ export function Feed(props: {
   // Reactions, edits, and images change heights without changing the list.
   useEffect(() => {
     const observer = new ResizeObserver(() => {
-      if (hold()) return
-      if (pinned.current && !restore.current) ref.current!.scrollTop = ref.current!.scrollHeight
+      if (!ref.current || hold()) return
+      if (pinned.current && !restore.current) ref.current.scrollTop = ref.current.scrollHeight
     })
     observer.observe(content.current!)
     // And the list itself: what sits above a thread comes and goes.

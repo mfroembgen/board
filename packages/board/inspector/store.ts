@@ -54,6 +54,8 @@ export type InboxList = 'all' | 'unread' | 'read' | 'snoozed'
 
 /** An inbox as the page knows it: one reader's items as its feed and its reads left them (`Kept`), what they follow, and how far each list is read. */
 export type Inbox = Kept & {
+  /** The tab is in the background or still catching up on what arrived there. */
+  paused?: boolean
   /** Whose it is: the actor the page reads as. */
   reader: string | null
   /** How many unread items the inbox has past the ones the page holds, by the board's last count: null until it has counted. */

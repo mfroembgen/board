@@ -75,14 +75,9 @@ export function Inbox(props: { state: State; now: number; lead: ReactNode; where
   const kept = useRef<string | null>(null)
   if (kept.current !== openId) kept.current = null
   useEffect(() => {
-    if (openId === null || openUnread === 0 || kept.current === openId) return
-    const read = () => {
-      if (document.visibilityState === 'visible') void board.readOpened(openId)
-    }
-    read()
-    document.addEventListener('visibilitychange', read)
-    return () => document.removeEventListener('visibilitychange', read)
-  }, [openId, openUnread])
+    if (openId === null || openUnread === 0 || kept.current === openId || state.inbox.paused) return
+    if (document.visibilityState === 'visible') void board.readOpened(openId)
+  }, [openId, openUnread, state.inbox.paused])
 
   // The page is always at an item: with none named, or one that's gone, the first unread, or else the list's first.
   const listed = older.all !== undefined
