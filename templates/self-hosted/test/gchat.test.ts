@@ -38,7 +38,12 @@ const answers: Record<string, unknown> = {
 type ChatPost = {
   text: string
   thread?: { name?: string; threadKey?: string }
-  accessoryWidgets?: { buttonList: { buttons: { onClick: { openLink: { url: string } } }[] } }[]
+  fallbackText?: string
+  cardsV2?: { card: { sections: { widgets: {
+    decoratedText?: { text: string; wrapText: boolean; bottomLabel: string }
+    buttonList?: { buttons: { text: string; onClick: { openLink: { url: string } } }[] }
+  }[] }[] } }[]
+  accessoryWidgets?: unknown[]
 }
 const posted: { url: URL; body: ChatPost }[] = []
 const createResponses: Response[] = []
@@ -140,7 +145,7 @@ test('a board task starts one Chat thread for Board replies and signed add-on me
   assert.equal(first.url.pathname, '/v1/spaces/AAAA/messages')
   assert.ok(first.url.searchParams.get('requestId'))
   assert.match(first.body.text, /Check the export/)
-  assert.equal(first.body.text.split('\n').at(-1), `https://board.test/?thread=${root.id}`)
+  assert.equal(first.body.text.split('\n').at(-1), `https://board.test/c/support?thread=${root.id}`)
   assert.ok(first.body.thread?.threadKey)
   assert.equal(first.body.thread.name, undefined)
   assert.equal(first.url.searchParams.get('messageReplyOption'), 'REPLY_MESSAGE_OR_FAIL')
@@ -167,31 +172,48 @@ test('a board task starts one Chat thread for Board replies and signed add-on me
   assert.equal(posted.length, at + 2)
 })
 
-test('a review in the configured GitLab opens the MR and Board task from Chat, and an edit clears stale buttons', async () => {
+test('a review card opens the MR and its Board channel thread and clears on a mismatched edit', async () => {
   const app = board({ ...syncFromEnv(threadEnv), gitlab: { token: 'test', webhookSecret: 'fixture', apiUrl: 'https://gitlab.test/team/api/v4' } })
   const at = posted.length
   const head = 'a'.repeat(40)
   const url = 'https://gitlab.test/team/acme/web/-/merge_requests/42'
-  const text = `Review Retry failed exports\n${url}\n${head}`
+  const text = `Review Retry <exports> & imports\n${url}\n${head}`
   const response = await asAda(app, 'POST', '/tasks', { channel: 'support', id: 'check-review', text, labels: { mr: 'acme/web!42', head } })
   assert.ok(response.ok)
   const { task } = (await response.json()) as { task: MessageView }
   const first = await eventually(async () => posted[at])
-  assert.match(first.body.text, /Retry failed exports/)
-  assert.match(first.body.text, /ada/i)
-  assert.ok(first.body.text.includes('acme/web!42'))
-  assert.doesNotMatch(first.body.text, /https:|[a-f0-9]{40}/)
-  assert.deepEqual(first.body.accessoryWidgets?.[0]?.buttonList.buttons.map((b) => b.onClick.openLink.url), [url, `https://board.test/?thread=${task.id}`])
+  const widgets = first.body.cardsV2?.[0].card.sections[0].widgets
+  const heading = widgets?.find((w) => w.decoratedText)?.decoratedText
+  assert.ok(heading)
+  assert.match(heading.text, /Retry &lt;exports&gt; &amp; imports/)
+  assert.match(heading.text, /<br>Review requested by <b>ada<\/b>/i)
+  assert.equal(heading.wrapText, true)
+  assert.match(heading.bottomLabel, /acme\/web.*!42/)
+  const buttons = widgets?.find((w) => w.buttonList)?.buttonList?.buttons
+  assert.deepEqual(buttons?.map((b) => b.onClick.openLink.url), [url, `https://board.test/c/support?thread=${task.id}`])
+  assert.ok(buttons?.[1].text.includes(`#${task.id}`))
+  assert.ok(!first.body.text)
+  assert.match(first.body.fallbackText ?? '', /Retry/)
+  assert.ok(!JSON.stringify(first.body).includes(head))
   assert.equal((await thread(app, task.id)).message.text, text)
 
   assert.ok((await asAda(app, 'POST', '/messages', { re: task.id, text: 'Checking' })).ok)
   const reply = await eventually(async () => posted[at + 1])
-  assert.equal(reply.body.accessoryWidgets, undefined)
+  assert.equal(reply.body.cardsV2, undefined)
+  assert.match(reply.body.text, /Checking/)
+
+  const labels = `/messages/${task.id}/labels`
+  assert.ok((await asAda(app, 'POST', labels, { set: { head: 'b'.repeat(40) } })).ok)
+  assert.deepEqual((await eventually(async () => posted[at + 2])).body.cardsV2, [])
+  assert.ok((await asAda(app, 'POST', labels, { set: { head } })).ok)
+  assert.deepEqual((await eventually(async () => posted[at + 3])).body.cardsV2, first.body.cardsV2)
   assert.ok((await asAda(app, 'POST', `/messages/${task.id}/edit`, { text: text.replace('gitlab.test', 'other.test') })).ok)
-  const edit = await eventually(async () => posted[at + 2])
+  const edit = await eventually(async () => posted[at + 4])
   assert.equal(edit.url.pathname, '/v1/spaces/AAAA/messages/m1.m1')
   assert.ok(edit.url.searchParams.get('updateMask')?.includes('accessoryWidgets'))
+  assert.ok(edit.url.searchParams.get('updateMask')?.includes('cardsV2'))
   assert.deepEqual(edit.body.accessoryWidgets, [])
+  assert.deepEqual(edit.body.cardsV2, [])
   assert.match(edit.body.text, /other\.test/)
 })
 

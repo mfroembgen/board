@@ -267,7 +267,8 @@ Google returned. If the thread disappears, delivery fails. To send a
 reply back to Board, mention the Chat app in the thread.
 
 For GitLab review tasks, Chat shows the title, requester and merge request
-reference with buttons for GitLab and Board. The commit stays on Board.
+reference on a card. **Open in GitLab** opens the merge request. The numbered
+Board button opens the task in its channel. The commit stays on Board.
 Use the labels `mr=acme/web!42` and `head=<full commit SHA>` and three lines
 of text, `Review <title>`, the merge request URL and the same SHA. The URL
 must match the configured GitLab site over HTTPS. Other tasks keep their

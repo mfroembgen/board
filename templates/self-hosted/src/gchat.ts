@@ -68,12 +68,25 @@ function reviewOf(message: Readonly<MessageView>, base?: string) {
   if (title && lines[1] === url) return { title, url, mr }
 }
 
-function reviewButtons(mergeRequest: string, task: string) {
-  const link = (text: string, url: string) => ({ text, onClick: { openLink: { url } } })
-  return [{ buttonList: { buttons: [link('Open in GitLab', mergeRequest), link('View Board task', task)] } }]
+function reviewCard(review: NonNullable<ReturnType<typeof reviewOf>>, requester: string, id: string, url: string) {
+  const bold = (value: string) => `<b>${value.replace(/\s+/g, ' ').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</b>`
+  const icon = (name: string) => ({ materialIcon: { name } })
+  const open = (url: string) => ({ openLink: { url } })
+  const decoratedText = {
+    startIcon: icon('rate_review'),
+    text: `${bold(review.title)}<br>Review requested by ${bold(requester)}`,
+    wrapText: true,
+    bottomLabel: review.mr.replace('!', ' · !'),
+  }
+  const buttons = [
+    { text: 'Open in GitLab', type: 'FILLED', icon: icon('open_in_new'), onClick: open(review.url) },
+    { text: `Board task #${id}`, onClick: open(url) },
+  ]
+  const widgets = [{ decoratedText }, { divider: {} }, { buttonList: { buttons } }]
+  return { cardId: 'review', card: { sections: [{ widgets }] } }
 }
 
-type Delivery = { space: string; requestId: string; widgets?: ReturnType<typeof reviewButtons> }
+type Delivery = { space: string; requestId: string; cards?: ReturnType<typeof reviewCard>[]; notes?: boolean }
 
 function messageFailure(action: string, error: unknown): never {
   const status = (error as { response?: { status?: number } })?.response?.status
@@ -97,32 +110,36 @@ class BoardChatAdapter extends GoogleChatAdapter {
     return this.sendText(delivery, message, threadName)
   }
 
-  private text(message: AdapterPostableMessage) {
-    return convertEmojiPlaceholders(this.formatConverter.renderPostable(message), 'gchat')
+  private content(message: AdapterPostableMessage, delivery?: Delivery) {
+    const text = convertEmojiPlaceholders(this.formatConverter.renderPostable(message), 'gchat')
+    const cardsV2 = delivery?.cards
+    if (!cardsV2?.length) return { text }
+    return delivery?.notes ? { text, cardsV2 } : { text: '', cardsV2, fallbackText: text }
   }
 
   override async editMessage(threadId: string, messageId: string, message: AdapterPostableMessage) {
     const delivery = this.boardThread.getStore()
-    if (!delivery?.widgets) return super.editMessage(threadId, messageId, message)
+    if (!delivery?.cards) return super.editMessage(threadId, messageId, message)
     const { spaceName } = this.decodeThreadId(threadId)
     const space = /^(spaces\/[\w-]+)\/messages\/[\w-]+(?:\.[\w-]+)*$/.exec(messageId)?.[1]
     if (space !== delivery.space || spaceName !== space) throw new Error('Missing or mismatched Google Chat message')
+    const { text } = this.content(message, delivery)
     const { data } = await this.chatApi.spaces.messages.patch({
       name: messageId,
-      updateMask: 'text,accessoryWidgets',
-      requestBody: { text: this.text(message), accessoryWidgets: delivery.widgets },
+      updateMask: 'text,cardsV2,accessoryWidgets',
+      requestBody: { text, cardsV2: delivery.cards, accessoryWidgets: [] },
     }).catch((error: unknown) => messageFailure('update', error))
     return { id: messageId, threadId, raw: data }
   }
 
-  private async sendText({ space: spaceName, requestId, widgets }: Delivery, message: AdapterPostableMessage, threadName?: string) {
-    const text = this.text(message)
-    const accessoryWidgets = !threadName && widgets?.length ? widgets : undefined
+  private async sendText(delivery: Delivery, message: AdapterPostableMessage, threadName?: string) {
+    const { space: spaceName, requestId } = delivery
+    const content = this.content(message, threadName ? undefined : delivery)
     const { data } = await this.chatApi.spaces.messages.create({
       parent: spaceName,
       requestId,
       messageReplyOption: 'REPLY_MESSAGE_OR_FAIL',
-      requestBody: { text, accessoryWidgets, thread: threadName ? { name: threadName } : { threadKey: 'board-' + requestId } },
+      requestBody: { ...content, thread: threadName ? { name: threadName } : { threadKey: 'board-' + requestId } },
     }).catch((error: unknown) => messageFailure('creation', error))
     const thread = data.thread?.name ?? threadName
     if (!validThread(spaceName, thread) || (threadName && thread !== threadName) || !data.name?.startsWith(`${spaceName}/messages/`))
@@ -153,8 +170,8 @@ export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops
   }
   const canStart = (space: string, message: MessageView) =>
     spaces.get(space) === message.channel && !message.origin && message.from === null
-  const taskUrl = (id: string) => {
-    const url = new URL('/', endpointUrl)
+  const taskUrl = ({ channel, id }: Readonly<MessageView>) => {
+    const url = new URL(`/c/${channel}`, endpointUrl)
     url.searchParams.set('thread', id)
     return url.href
   }
@@ -176,20 +193,21 @@ export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops
     if (sync.event.type === 'thread.synced' && (!threadSpaces.has(space) || !canStart(space, sync.message)))
       return drops.record('gchat', 'excluded_target')
     const delivery: Delivery = { space, requestId: '' }
-    if (sync.message.re === null && sync.message.task) {
-      const review = reviewOf(sync.message, gitlabBase)
-      delivery.widgets = review ? reviewButtons(review.url, taskUrl(sync.message.id)) : []
-    }
+    const task = sync.message.re === null && sync.message.task ? sync.message : null
+    const current = task && reviewOf(task, gitlabBase)
     const render: Renderer = (input) => {
       const { message } = input
       delivery.requestId = hash('sha256', JSON.stringify([endpointUrl, sync.target, message.thread, message.id, message.createdAt]))
       if (message.re !== null || !message.task) return provider.render(input)
-      const review = reviewOf(message, gitlabBase)
-      if (review) {
-        const plain = (value: string) => escapeMarkdown(value.replace(/\s+/g, ' ').replaceAll('<', '‹').replaceAll('>', '›'))
-        return `**${plain(review.title)}**\nReview requested by ${plain(input.label)}\n${plain(review.mr)}`
+      if (task) {
+        delivery.cards = current ? [reviewCard(current, input.label, task.id, taskUrl(task))] : []
+        delivery.notes = task.attachments.length > 0
       }
-      return `${provider.render(input)}\n\n${taskUrl(message.id)}`
+      const review = reviewOf(message, gitlabBase)
+      if (!review) return `${provider.render(input)}\n\n${taskUrl(message)}`
+      if (message.attachments.length) return ''
+      const preview = `Review requested by ${input.label} · ${review.mr} · ${review.title}`
+      return escapeMarkdown(preview.replace(/\s+/g, ' ').replaceAll('<', '‹').replaceAll('>', '›'))
     }
     return adapter.boardThread.run(delivery, () => sync.deliver({ render }))
   }
