@@ -188,10 +188,11 @@ sync's does:
 | GitLab event | What the board does |
 | --- | --- |
 | Merge request opened | A root `MR !<iid>: <title>` with its link, labelled `mr=<project path>!<iid>`, `author=<username>`, `head=<sha>` and `state=open` or `state=draft` |
-| New commits | Sets `head` and unsets the merge request's `ci.<project ID>-<iid>.*`, with no reply, unless the pipeline for the new head commit has already failed |
+| New commits | Sets `head` and clears `review`, `review.first_vote` and the merge request's `ci.<project ID>-<iid>.*`, with no reply, unless the pipeline for the new head commit has already failed |
 | Marked ready or draft | Sets `state` |
 | Title changed | Edits the root to say the new title |
-| Approved by someone | A reply ("approved by ada"). `review=approved` follows GitLab's `approved` for the merge request at that moment, so a late approval event can't bring back one since lost |
+| Reviewers assigned or removed | The `reviewers` label follows GitLab's reviewer list. Assignees have no effect. |
+| Approved by someone | A reply ("approved by ada"). The `review` label shows `partial` or `approved` and clears when approvals are lost. `review.first_vote` shows the earliest dated vote on a fully approved MR, or `none` when GitLab confirms there are no votes. |
 | Merged, closed | A reply ("merged by julian", "closed by ada") and `state=merged` or `state=closed` |
 | Reopened | A reply ("reopened by ada") and `state=open` or `state=draft` |
 | Pipeline failed or canceled | A reply from GitLab CI ("pipeline failed on acme/platform/web!7 at a1b2c3d4: <link>") and `ci.<project ID>-<iid>.pipeline=failed` or `canceled` |
@@ -217,7 +218,7 @@ approval events, can create roots for items that are already closed. Title
 edits, draft changes, new commits, approval removals, and pipeline events
 can create roots when the webhook says the item is open. A lifecycle root is
 attributed to the actor or to GitLab CI for a pipeline. The mirror owns
-`state`, `head`, `review`, `author`, and `ci.*` on those roots, and unsets
+`state`, `head`, `review`, `review.first_vote`, `reviewers`, `author` and `ci.*` on those roots, and unsets
 `author` when GitLab returns the author without a username.
 The adapter passes new public comments and their emoji. Comment edits and
 deletes, system notes, and internal and confidential notes stay on GitLab. Point the webhook
@@ -273,6 +274,31 @@ Use the labels `mr=acme/web!42` and `head=<full commit SHA>` and three lines
 of text, `Review <title>`, the merge request URL and the same SHA. The URL
 must match the configured GitLab site over HTTPS. Other tasks keep their
 plain text and Board link.
+
+In a mapped thread space, Board edits the original card as reviewers claim,
+release or finish the task. Review progress and GitLab approval are separate.
+Board matches a GitLab import by project, merge request URL and revision,
+then checks GitLab for the current reviewers and approval. It never writes
+to GitLab for these checks.
+
+To opt a review into automatic task handling, create an unassigned task
+with no dependencies and the client ID `lfr:<mr>:<head>`, or use the
+CLI’s `--idempotency-key lfr:<mr>:<head>`. When posting under a profile,
+pass its lowercase name with `--as` so Board can match the request key.
+A reviewer assignment, draft, closure, merge or newer commit takes the
+request out of the ready queue. Board lifts its hold when the reason clears.
+
+Full approval completes an available task only when at least one reviewer
+voted and every vote came after GitLab created the latest diff version for
+the requested commit. The card flags earlier votes. Missing or inconsistent
+version or vote dates leave the task for a person to check.
+An active reviewer keeps their claim. Revoking approval changes the status
+on the completed task and card without undoing completion.
+
+To recheck an existing request after enabling sync, run
+`vb label <task-id> review.sync=1`. This can complete an approved task.
+The request needs a matching imported GitLab thread. A successful check
+clears `review.sync` and shows the current status.
 
 If a reply arrives before Board records the Chat thread, the app's
 thread key tells Board to wait for the receipt. Without the key, an

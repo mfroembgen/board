@@ -217,6 +217,157 @@ test('a review card opens the MR and its Board channel thread and clears on a mi
   assert.match(edit.body.text, /other\.test/)
 })
 
+async function reviewTask(options: { id?: string; manual?: boolean; assigned?: boolean } = {}) {
+  const project = { id: 42, name: 'web', path_with_namespace: 'acme/web', web_url: 'https://gitlab.test/acme/web' }
+  const apiUrl = 'https://gitlab.test/api/v4'
+  const api = `${apiUrl}/projects/42/merge_requests/7`
+  const mr = 'acme/web!7'
+  const head = 'a'.repeat(40)
+  const url = project.web_url + '/-/merge_requests/7'
+  const user = { id: 8, name: 'Bo', username: 'bo' }
+  const item = { iid: 7, state: 'opened', sha: head, reviewers: [] as typeof user[], title: 'Retry exports', web_url: url, references: { full: mr }, author: user }
+  answers[apiUrl + '/user'] = { id: 99, username: 'board', name: 'Board' }
+  answers[apiUrl + '/projects/42'] = project
+  answers[api] = item
+  answers[api + '/versions?per_page=1'] = [{ head_commit_sha: head, created_at: '2026-03-02T00:00:00Z' }]
+  const vote: { user: typeof user; approved_at?: string } = { user, approved_at: '2026-03-02T12:00:00Z' }
+  const app = board({ ...syncFromEnv(threadEnv), gitlab: { token: 'test', webhookSecret: 'fixture', apiUrl, botUserId: 99 } })
+  const at = posted.length
+  const response = await asAda(app, 'POST', '/tasks', {
+    channel: 'support', id: options.id ?? `lfr:${mr}:${head}`, ...(options.assigned && { for: ADA + '+helper' }), text: `Review ${item.title}\n${url}\n${head}`, labels: { mr, head },
+  })
+  assert.ok(response.ok)
+  const { task: { id } } = await response.json() as { task: MessageView }
+  const path = '/tasks/' + id
+  const card = async (pattern: RegExp) => {
+    const post = await eventually(async () => {
+      const current = posted.at(-1)
+      if (posted.length > at && pattern.test(JSON.stringify(current?.body.cardsV2))) return current
+    })
+    assert.deepEqual(posted.slice(at).map((p) => p.url.pathname), [
+      '/v1/spaces/AAAA/messages', ...posted.slice(at + 1).map(() => '/v1/spaces/AAAA/messages/m1.m1'),
+    ])
+    assert.ok(!JSON.stringify(post.body).includes(head))
+  }
+  await card(/Retry exports/)
+  if (options.manual) assert.ok((await asAda(app, 'POST', path + '/block', { reason: 'Ask the owner' })).ok)
+  let delivery = 0
+  const change = async (action: string, approved: boolean, approved_by = approved ? [vote] : []) => {
+    answers[api + '/approvals'] = { approved, approvals_left: approved ? 0 : 1, approved_by }
+    const response = await app(new Request(URL_ + '/webhooks/gitlab', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-gitlab-event': 'Merge Request Hook', 'x-gitlab-token': 'fixture', 'idempotency-key': String(++delivery) },
+      body: JSON.stringify({ object_kind: 'merge_request', project, user, changes: action === 'update' ? { reviewers: { current: item.reviewers } } : {},
+        object_attributes: { iid: 7, action, state: item.state, title: item.title, url, last_commit: { id: item.sha }, source: project, target: project } }),
+    }))
+    assert.equal(response.status, 200)
+  }
+  const state = (state: string, review?: string) => until(app, id, ({ message: { labels } }) =>
+    labels['board.task'] === state && (!review || labels.review === review))
+  const claim = async () => {
+    const response = await asAda(app, 'POST', path + '/claim', { lease: 60 })
+    const { claim: { epoch, token } } = await response.json() as { claim: { epoch: number; token: string } }
+    return async (action: 'complete' | 'release') => assert.ok((await asAda(app, 'POST', path + '/' + action, { epoch, token })).ok)
+  }
+  const refresh = async () => {
+    const response = await asAda(app, 'POST', '/messages/' + id + '/labels', { set: { 'review.sync': '1' } })
+    assert.ok(response.ok)
+    await until(app, id, ({ message }) => !message.labels['review.sync'])
+  }
+  return { card, change, claim, item, state, user, vote, refresh }
+}
+
+test('the original review card follows a reviewer, release and result-less completion without an approval', async () => {
+  const { card, claim, state } = await reviewTask()
+  const first = await claim()
+  await card(/in review.*ada/i)
+  await first('release')
+  await card(/open for review/i)
+  const second = await claim()
+  await second('complete')
+  await card(/reviewed.*ada/i)
+  const { message, replies } = await state('completed')
+  assert.notEqual(message.labels.review, 'approved')
+  assert.deepEqual(replies, [])
+})
+
+test('only full GitLab approval completes the matching request, and losing it updates the same card', async () => {
+  const { card, change, state, user, vote, refresh } = await reviewTask()
+  const earlier = { user: { ...user, id: 9 }, approved_at: '2026-03-01T12:00:00Z' }
+  await change('open', true, [earlier])
+  await state('ready', 'retained')
+  await change('unapproval', true, [])
+  await state('ready', 'pending')
+  await card(/approval needed/i)
+  await change('approval', false, [vote])
+  await state('ready', 'partial')
+  await card(/partial/i)
+  await change('approved', true, [{ user }])
+  await state('ready', 'unverified')
+  await card(/check approval on GitLab/i)
+  await change('approval', true, [vote, earlier])
+  await state('ready', 'retained')
+  await card(/open for review.*earlier vote/i)
+  await change('unapproval', true)
+  assert.equal((await state('completed', 'approved')).message.labels.reviewer, undefined)
+  await card(/reviewed.*approved/i)
+  await change('unapproved', false)
+  await state('completed', 'pending')
+  await refresh()
+  const { replies } = await state('completed', 'pending')
+  await card(/reviewed.*approval needed/i)
+  assert.deepEqual(replies, [])
+})
+
+test('only the exact CLI request key opts in, and approval respects manual holds and assignments', async () => {
+  // Created by the CLI as Ada with --idempotency-key lfr:acme/web!7:<head>.
+  const id = `key:${ADA}:52fae69ed3c23e89b5ea224c09d1923b`
+  for (const options of [{ id }, { id: `key:${ADA}:${'a'.repeat(32)}` }, { manual: true }, { assigned: true }]) {
+    const { change, state } = await reviewTask(options)
+    await change('approved', true)
+    await state(options.manual ? 'blocked' : options.id === id ? 'completed' : 'ready', 'approved')
+  }
+})
+
+test('closing a merge request holds the review until reopen, and approval leaves an active claim alone', async () => {
+  const { card, change, claim, item, state } = await reviewTask()
+  item.state = 'closed'
+  await change('close', false)
+  await state('blocked', 'closed')
+  await card(/closed/i)
+  item.state = 'opened'
+  await change('reopen', false)
+  await state('ready', 'pending')
+  const finish = await claim()
+  await change('approved', true)
+  await state('claimed', 'approved')
+  await card(/in review.*approved/i)
+  await finish('release')
+  await state('completed', 'approved')
+  await card(/reviewed.*approved/i)
+})
+
+test('reviewer assignment, removal, a new head and merge change the queue without a second Chat post', async () => {
+  const { card, change, item, state, user } = await reviewTask()
+  item.reviewers = [user]
+  await change('update', false)
+  await state('blocked', 'pending')
+  await card(/assigned to @bo/i)
+  item.reviewers = []
+  await change('update', false)
+  await state('ready', 'pending')
+  await card(/open for review/i)
+  item.sha = 'b'.repeat(40)
+  await change('approved', true)
+  await state('blocked', 'superseded')
+  await card(/new commit pushed/i)
+  item.sha = 'a'.repeat(40)
+  item.state = 'merged'
+  await change('merge', false)
+  await state('blocked', 'merged')
+  await card(/merged/i)
+})
+
 test('only local posts to the configured channel start threads', async () => {
   assert.throws(() => board(syncFromEnv({ ...threadEnv, GOOGLE_CHAT_THREAD_SPACES: 'spaces/CCCC' })), /GOOGLE_CHAT_THREAD_SPACES/)
   const app = board(syncFromEnv(threadEnv))

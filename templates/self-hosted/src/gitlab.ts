@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { createGitLabAdapter, type GitLabAdapter } from '@chat-adapter/gitlab'
 import { DroppedError, type MessageView } from '@vercel/board'
 import type { ResolveIdentities } from '@vercel/board/backend-local'
-import type { ExternalAuthor, Receive, ReceivedEvent, SyncFn, SyncOverrides, SyncProvider, SyncRoot } from '@vercel/board/sync'
+import type { ExternalAuthor, Receive, ReceivedEvent, SyncFn, SyncOverrides, SyncRoot } from '@vercel/board/sync'
 import { chatSdk, type ChatSdkEvent } from '@vercel/board/sync-chat-sdk'
 import { segment } from './channels.ts'
 import { GITLAB_USERNAME } from './directory.ts'
@@ -62,12 +62,14 @@ type Hook = {
   }
   source_pipeline?: { project?: ProjectRef }
 }
+type Approvals = { approved?: boolean; approvals_left?: number; approved_by?: { user: User; approved_at: string }[] }
 type Noteable = {
   iid: number
   title: string
   web_url: string
   state: string
   draft?: boolean
+  reviewers?: User[]
   confidential?: boolean
   sha?: string
   references?: { full?: string }
@@ -103,6 +105,17 @@ function mergeRequestState(item: Noteable): string {
   return item.draft ? 'draft' : 'open'
 }
 
+function reviewersOf({ reviewers = [] }: Noteable): string {
+  const names: string[] = []
+  const count = reviewers.length + ' reviewers'
+  for (const { username } of reviewers) {
+    if (!username || !GITLAB_USERNAME.test(username)) return count
+    names.push('@' + username)
+  }
+  const label = names.join(', ')
+  return label.length <= 256 ? label : count
+}
+
 function headFailure(project: number | string, item: Noteable): Record<string, string> {
   const head = item.head_pipeline
   if (!head || head.sha !== item.sha || !PIPELINE_FAILED.includes(head.status ?? '')) return {}
@@ -115,7 +128,13 @@ const authorLabel = (item: Noteable): Record<string, string> =>
 function rootOf(project: number | string, kind: Kind, item: Noteable): Omit<SyncRoot, 'raw'> {
   const author = authorOf(item.author)
   if (kind === 'mr') {
-    const labels = { mr: item.references?.full ?? '', ...authorLabel(item), state: mergeRequestState(item), ...(item.sha ? { head: item.sha } : {}), ...headFailure(project, item) }
+    const reviewers = reviewersOf(item)
+    const labels = {
+      mr: item.references?.full ?? '', ...authorLabel(item), state: mergeRequestState(item),
+      ...(item.sha ? { head: item.sha } : {}),
+      ...(reviewers ? { reviewers } : {}),
+      ...headFailure(project, item),
+    }
     return { text: `MR !${item.iid}: ${item.title}\n${item.web_url}`, labels, author }
   }
   const labels = { issue: item.references?.full ?? '', ...authorLabel(item), state: item.state === 'closed' ? 'closed' : 'open' }
@@ -154,7 +173,7 @@ function mergeRequestUpdates(hook: Hook, base: Omit<Change, 'type'>): Change[] {
   const createRoot = hook.object_attributes?.state === 'opened'
   const updates: Change[] = []
   if (changes.title) updates.push({ ...base, type: 'mr.edited', retitled: true, createRoot })
-  if ('draft' in changes || 'work_in_progress' in changes) updates.push({ ...base, type: 'mr.state', createRoot })
+  if ('draft' in changes || 'work_in_progress' in changes || 'reviewers' in changes || 'reviewer_ids' in changes) updates.push({ ...base, type: 'mr.state', createRoot })
   if (hook.object_attributes?.oldrev) updates.push({ ...base, type: 'mr.synchronized', owns: [ciPrefix(base.project, base.iid)], createRoot })
   return updates
 }
@@ -289,7 +308,7 @@ export function gitlab(
   drops: Drops,
   threadRoot: (message: string) => Promise<MessageView>,
   resolveIdentities?: ResolveIdentities,
-): SyncProvider {
+) {
   const adapter: GitLabAdapter = createGitLabAdapter({
     token: options.token,
     webhookSecret: options.webhookSecret,
@@ -331,8 +350,46 @@ export function gitlab(
   const noteableOf = (project: string, kind: string, iid: string) =>
     adapter.request<Noteable>('GET', `/projects/${project}/${kind === 'mr' ? 'merge_requests' : 'issues'}/${iid}`)
 
-  const approvedOf = async (project: string, iid: string) =>
-    (await adapter.request<{ approved?: boolean }>('GET', `/projects/${project}/merge_requests/${iid}/approvals`)).approved === true
+  const approvalsOf = async (project: string, iid: string) => {
+    const path = `/projects/${project}/merge_requests/${iid}/approvals`
+    const votes = await adapter.request<Approvals>('GET', path)
+    const voted = votes.approved_by?.some(({ user }) => (user?.id ?? 0) > 0)
+    const approved = votes.approved === true && (votes.approvals_left ?? 0) === 0 && voted !== false
+    const first = (votes.approved_by ?? []).reduce((time, { user, approved_at }) =>
+      (user?.id ?? 0) > 0 ? Math.min(time, Date.parse(approved_at)) : NaN, Infinity)
+    const labels: Record<string, string> = {}
+    if (approved || voted) labels.review = approved ? 'approved' : 'partial'
+    // Removing a vote carried over from a push can leave GitLab's overall approval unchanged.
+    if (approved && Number.isFinite(first)) labels['review.first_vote'] = new Date(first).toISOString()
+    if (votes.approved_by?.length === 0) labels['review.first_vote'] = 'none'
+    return { approved, voted, first, labels }
+  }
+
+  const readReview = async (project: string, iid: string) => {
+    const item = await noteableOf(project, 'mr', iid).catch(unreadable)
+    const mr = item?.references?.full
+    if (!item?.sha || !mr || item.confidential || excludedBy(mr.split('!')[0])) return
+    if (!['opened', 'closed', 'merged'].includes(item.state)) return
+    const state = mergeRequestState(item)
+    const current = { mr, head: item.sha, url: item.web_url, reviewers: reviewersOf(item) }
+    if (state !== 'open') return { ...current, review: state }
+    const approvals = await approvalsOf(project, iid).catch(unreadable)
+    if (approvals?.voted === undefined || !Array.isArray(item.reviewers)) return { ...current, review: 'unverified' }
+    const { approved, voted, first } = approvals
+    if (!approved || !voted) return { ...current, review: voted ? 'partial' : 'pending' }
+    if (!Number.isFinite(first)) return { ...current, review: 'unverified' }
+
+    // GitLab can carry votes across a push. A commit's author date can't tell us when GitLab saw it.
+    const path = `/projects/${project}/merge_requests/${iid}/versions?per_page=1`
+    const versions = await adapter.request<{ head_commit_sha: string; created_at: string }[]>('GET', path).catch(unreadable)
+    const latest = versions?.[0]
+    const created = Date.parse(latest?.created_at ?? '')
+    if (latest?.head_commit_sha !== item.sha || !Number.isFinite(created)) return { ...current, review: 'unverified' }
+    if (first <= created) return { ...current, review: 'retained' }
+    const confirmed = await noteableOf(project, 'mr', iid)
+    if (confirmed.sha !== item.sha || mergeRequestState(confirmed) !== state) throw new Error('Merge request changed during approval check')
+    return { ...current, review: 'approved' }
+  }
 
   const requiredItem = async <T>(lookup: Promise<T>): Promise<T | null> => {
     const value = await lookup.catch(unreadable)
@@ -342,16 +399,22 @@ export function gitlab(
 
   const reconciled = async (event: Lifecycle, project: string, kind: Kind, item: Noteable, kept: Kept): Promise<SyncOverrides | null> => {
     const current = rootOf(project, kind, item)
-    const state = { ...authorLabel(item), state: current.labels.state!, ...(kind === 'mr' && item.sha ? { head: item.sha } : {}) }
+    const state: Record<string, string> = { ...authorLabel(item), state: current.labels.state! }
     const unset = item.author?.username ? [] : ['author']
+    if (kind === 'mr') {
+      if (item.sha) state.head = item.sha
+      if (current.labels.reviewers) state.reviewers = current.labels.reviewers
+      else unset.push('reviewers')
+      if (event.type === 'mr.synchronized') Object.assign(state, headFailure(project, item))
+    }
     const overrides: SyncOverrides = { labels: { ...event.labels, ...state }, unset, root: () => ({ text: current.text, labels: current.labels }) }
-    if (event.type === 'mr.synchronized') return { ...overrides, labels: { ...overrides.labels, ...headFailure(project, item) } }
+    if (event.type === 'mr.synchronized') return { ...overrides, unset: [...unset, 'review', 'review.first_vote'] }
     if (APPROVAL_EVENTS.includes(event.type)) {
-      const approved = await requiredItem(approvedOf(project, String(item.iid)))
-      if (approved === null) return null
+      const approvals = await requiredItem(approvalsOf(project, String(item.iid)))
+      if (approvals === null) return null
       const { review: _, ...labels } = overrides.labels!
-      if (approved) return { ...overrides, labels: { ...labels, review: 'approved' } }
-      return { ...overrides, labels, unset: [...unset, 'review'] }
+      for (const key of ['review', 'review.first_vote']) if (!(key in approvals.labels)) unset.push(key)
+      return { ...overrides, labels: { ...labels, ...approvals.labels } }
     }
     if (!event.type.startsWith('ci.')) return overrides
     const head = item.head_pipeline
@@ -428,9 +491,9 @@ export function gitlab(
         if (item.confidential === true) throw new Error(`GitLab issue ${project}#${iid} is confidential now`)
         const root = rootOf(project, kind, item)
         if (kind === 'issue') return root
-        const approved = await requiredItem(approvedOf(project, iid))
-        if (approved === null) throw new DroppedError([])
-        return approved ? { ...root, labels: { ...root.labels, review: 'approved' } } : root
+        const approvals = await requiredItem(approvalsOf(project, iid))
+        if (approvals === null) throw new DroppedError([])
+        return { ...root, labels: { ...root.labels, ...approvals.labels } }
       },
     },
     sync,
@@ -457,5 +520,5 @@ export function gitlab(
   provider.post = (target, kind, body) => post(target, kind, { ...body, markdown: withoutQuickActions(body.markdown) })
   const edit = provider.edit.bind(provider)
   provider.edit = (thread, message, body) => edit(thread, message, { ...body, markdown: withoutQuickActions(body.markdown) })
-  return provider
+  return Object.assign(provider, { readReview })
 }
