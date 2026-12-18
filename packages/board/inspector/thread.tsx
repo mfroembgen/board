@@ -47,22 +47,14 @@ export function ThreadPane(props: {
   const unreadFrom = item?.unreadFrom ?? null
   const held = item !== undefined || state.inbox.older.unread !== undefined
   const [place, setPlace] = useState(arriving)
+  const looking = !state.inbox.paused && document.visibilityState === 'visible'
   useEffect(() => {
     if (!held || props.one !== undefined) return
-    const look = () => setPlace((was) => lookedAt(was, reader, unreadFrom, document.visibilityState === 'visible'))
-    look()
-    document.addEventListener('visibilitychange', look)
-    return () => document.removeEventListener('visibilitychange', look)
-  }, [id, reader, unreadFrom, held, props.one !== undefined])
+    setPlace((was) => lookedAt(was, reader, unreadFrom, looking))
+  }, [id, reader, unreadFrom, held, looking, props.one !== undefined])
   useEffect(() => {
-    if (unread === 0 || props.one !== undefined) return
-    const read = () => {
-      if (document.visibilityState === 'visible') void board.readOpened(id)
-    }
-    read()
-    document.addEventListener('visibilitychange', read)
-    return () => document.removeEventListener('visibilitychange', read)
-  }, [id, unread, props.one !== undefined])
+    if (looking && unread > 0 && props.one === undefined) void board.readOpened(id)
+  }, [id, unread, looking, props.one !== undefined])
   // The inbox reads its own item, and says where its line is: where what was new started as its reader came to it.
   const newFrom = props.one ? props.one.newFrom : newFromFor(place, reader)
   // Where the thread's copies are, on the platforms it syncs with.

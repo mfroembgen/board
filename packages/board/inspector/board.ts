@@ -518,6 +518,25 @@ async function followTyping(each: (typing: TypingView[]) => void, signal: AbortS
 const sayTyping = (thread: string) => team.typing(thread, undefined, { lease: TYPING_LEASE })
 // #endregion
 
+// Some browsers keep background tabs visible. Reserve two connections for typing and the
+// inbox only while this tab has focus. The feed stays open for mentions in every tab.
+function whileActive(owner: AbortSignal, start: (signal: AbortSignal) => void, pause: () => void) {
+  let active: AbortController | undefined
+  const change = () => {
+    if (document.visibilityState === 'hidden' || document.hasFocus?.() === false) {
+      active?.abort()
+      active = undefined
+      pause()
+    } else if (!active) {
+      active = new AbortController()
+      start(active.signal)
+    }
+  }
+  owner.addEventListener('abort', () => active?.abort(), { once: true })
+  for (const event of ['focus', 'blur', 'visibilitychange']) addEventListener(event, change, { signal: owner })
+  change()
+}
+
 /** The list being followed: stopped when the page reads as someone else. */
 let typingFollow: AbortController | null = null
 
@@ -525,7 +544,12 @@ let typingFollow: AbortController | null = null
 function openTyping() {
   typingFollow?.abort()
   const run = (typingFollow = new AbortController())
-  followTyping((typing) => run === typingFollow && set((s) => ({ ...s, typing })), run.signal).catch(() => {})
+  const clear = () => set((s) => s.typing.length ? { ...s, typing: [] } : s)
+  clear()
+  const listen = (signal: AbortSignal) => {
+    followTyping((typing) => !signal.aborted && set((s) => ({ ...s, typing })), signal).catch(() => {})
+  }
+  whileActive(run.signal, listen, clear)
 }
 
 /** How often a thread hears you're typing while you go on, in ms: under the lease, so it never lapses between two. */
@@ -654,9 +678,33 @@ export async function openInbox() {
     set((s) => store.applyInboxEvent(s, event))
     countAgain(run)
   }
-  followInbox(cursor, heard, run.signal).catch((error) => {
-    if (run === reading) toast(`Inbox updates stopped: ${said(error)}`)
-  })
+  // Catch up before an open thread places its first unread marker and marks replies read.
+  const pause = (paused: boolean) => set((s) => ({ ...s, inbox: { ...s.inbox, paused } }))
+  const listen = async (signal: AbortSignal) => {
+    let after = state.inbox.cursor ?? cursor
+    let failures = 0
+    while (state.inbox.paused) {
+      try {
+        const page = await team.inbox.poll({ after, wait: 0 }, signal)
+        if (signal.aborted) return
+        for (const event of page.events) heard(event)
+        if (page.cursor === after) pause(false)
+        after = page.cursor
+      } catch (error) {
+        if (signal.aborted) return
+        const { status, retryAfter = 0 } = error instanceof BoardError ? error : { status: 0 }
+        if (status === 501 || (status >= 400 && status < 500 && status !== 429)) throw error
+        await new Promise((done) => setTimeout(done, 1000 * Math.max(retryAfter, Math.min(30, 2 ** failures++))))
+        if (signal.aborted) return
+      }
+    }
+    await followInbox(after, (event) => !signal.aborted && heard(event), signal)
+  }
+  whileActive(run.signal, (signal) => {
+    listen(signal).catch((error) => {
+      if (!signal.aborted) toast(`Inbox updates stopped: ${said(error)}`)
+    })
+  }, () => pause(true))
   // What's unread past the first page, for the sidebar's dots; and what's followed, for each channel's and thread's toggle.
   void loadInboxList('unread')
   void loadFollows(run)
