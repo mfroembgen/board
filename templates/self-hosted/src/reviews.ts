@@ -97,7 +97,7 @@ export function reviewWatcher(base: string, channels: Set<string>, readReview: R
         if (event.type !== 'message.posted' && event.type !== 'labels.changed') return
         if (event.type === 'labels.changed') {
           const { set, unset } = event.payload
-          if (!['head', 'state', 'review', 'reviewers'].some((key) => key in set || unset.includes(key))) return
+          if (!['head', 'state', 'review', 'reviewers', 'review.first_vote'].some((key) => key in set || unset.includes(key))) return
         }
         for (const channel of channels) {
           let after: string | undefined

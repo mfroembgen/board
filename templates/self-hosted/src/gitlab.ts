@@ -355,7 +355,13 @@ export function gitlab(
     const votes = await adapter.request<Approvals>('GET', path)
     const voted = votes.approved_by?.some(({ user }) => (user?.id ?? 0) > 0)
     const approved = votes.approved === true && (votes.approvals_left ?? 0) === 0 && voted !== false
-    return { approved, voted, votes: votes.approved_by }
+    const first = (votes.approved_by ?? []).reduce((time, { user, approved_at }) =>
+      (user?.id ?? 0) > 0 ? Math.min(time, Date.parse(approved_at)) : NaN, Infinity)
+    const labels: Record<string, string> = {}
+    if (approved || voted) labels.review = approved ? 'approved' : 'partial'
+    // Removing a vote carried over from a push can leave GitLab's overall approval unchanged.
+    if (approved && Number.isFinite(first)) labels['review.first_vote'] = new Date(first).toISOString()
+    return { approved, voted, first, labels }
   }
 
   const readReview = async (project: string, iid: string) => {
@@ -367,21 +373,18 @@ export function gitlab(
     const current = { mr, head: item.sha, url: item.web_url, reviewers: reviewersOf(item) }
     if (state !== 'open') return { ...current, review: state }
     const approvals = await approvalsOf(project, iid).catch(unreadable)
-    if (!approvals?.votes || !Array.isArray(item.reviewers)) return { ...current, review: 'unverified' }
-    const { approved, voted, votes } = approvals
+    if (approvals?.voted === undefined || !Array.isArray(item.reviewers)) return { ...current, review: 'unverified' }
+    const { approved, voted, first } = approvals
     if (!approved || !voted) return { ...current, review: voted ? 'partial' : 'pending' }
+    if (!Number.isFinite(first)) return { ...current, review: 'unverified' }
 
     // GitLab can carry votes across a push. A commit's author date can't tell us when GitLab saw it.
     const path = `/projects/${project}/merge_requests/${iid}/versions?per_page=1`
     const versions = await adapter.request<{ head_commit_sha: string; created_at: string }[]>('GET', path).catch(unreadable)
     const latest = versions?.[0]
-    if (!latest || latest.head_commit_sha !== item.sha || !Number.isFinite(Date.parse(latest.created_at))
-      || !votes.every(({ user, approved_at }) => (user?.id ?? 0) > 0 && Number.isFinite(Date.parse(approved_at)))) {
-      return { ...current, review: 'unverified' }
-    }
-    if (votes.some(({ approved_at }) => Date.parse(approved_at) <= Date.parse(latest.created_at))) {
-      return { ...current, review: 'retained' }
-    }
+    const created = Date.parse(latest?.created_at ?? '')
+    if (latest?.head_commit_sha !== item.sha || !Number.isFinite(created)) return { ...current, review: 'unverified' }
+    if (first <= created) return { ...current, review: 'retained' }
     const confirmed = await noteableOf(project, 'mr', iid)
     if (confirmed.sha !== item.sha || mergeRequestState(confirmed) !== state) throw new Error('Merge request changed during approval check')
     return { ...current, review: 'approved' }
@@ -404,14 +407,13 @@ export function gitlab(
       if (event.type === 'mr.synchronized') Object.assign(state, headFailure(project, item))
     }
     const overrides: SyncOverrides = { labels: { ...event.labels, ...state }, unset, root: () => ({ text: current.text, labels: current.labels }) }
-    if (event.type === 'mr.synchronized') return { ...overrides, unset: [...unset, 'review'] }
+    if (event.type === 'mr.synchronized') return { ...overrides, unset: [...unset, 'review', 'review.first_vote'] }
     if (APPROVAL_EVENTS.includes(event.type)) {
       const approvals = await requiredItem(approvalsOf(project, String(item.iid)))
       if (approvals === null) return null
       const { review: _, ...labels } = overrides.labels!
-      if (approvals.approved) return { ...overrides, labels: { ...labels, review: 'approved' } }
-      if (approvals.voted) return { ...overrides, labels: { ...labels, review: 'partial' } }
-      return { ...overrides, labels, unset: [...unset, 'review'] }
+      for (const key of ['review', 'review.first_vote']) if (!(key in approvals.labels)) unset.push(key)
+      return { ...overrides, labels: { ...labels, ...approvals.labels } }
     }
     if (!event.type.startsWith('ci.')) return overrides
     const head = item.head_pipeline
@@ -490,8 +492,7 @@ export function gitlab(
         if (kind === 'issue') return root
         const approvals = await requiredItem(approvalsOf(project, iid))
         if (approvals === null) throw new DroppedError([])
-        const review = approvals.approved ? 'approved' : approvals.voted ? 'partial' : null
-        return review ? { ...root, labels: { ...root.labels, review } } : root
+        return { ...root, labels: { ...root.labels, ...approvals.labels } }
       },
     },
     sync,

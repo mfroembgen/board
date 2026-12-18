@@ -217,7 +217,7 @@ test('a review card opens the MR and its Board channel thread and clears on a mi
   assert.match(edit.body.text, /other\.test/)
 })
 
-async function reviewTask(options: { id?: string; manual?: boolean; assigned?: boolean; voteTime?: string | undefined } = {}) {
+async function reviewTask(options: { id?: string; manual?: boolean; assigned?: boolean } = {}) {
   const project = { id: 42, name: 'web', path_with_namespace: 'acme/web', web_url: 'https://gitlab.test/acme/web' }
   const apiUrl = 'https://gitlab.test/api/v4'
   const api = `${apiUrl}/projects/42/merge_requests/7`
@@ -230,7 +230,7 @@ async function reviewTask(options: { id?: string; manual?: boolean; assigned?: b
   answers[apiUrl + '/projects/42'] = project
   answers[api] = item
   answers[api + '/versions?per_page=1'] = [{ head_commit_sha: head, created_at: '2026-03-02T00:00:00Z' }]
-  const approved_at = 'voteTime' in options ? options.voteTime : '2026-03-02T12:00:00Z'
+  const vote: { user: typeof user; approved_at?: string } = { user, approved_at: '2026-03-02T12:00:00Z' }
   const app = board({ ...syncFromEnv(threadEnv), gitlab: { token: 'test', webhookSecret: 'fixture', apiUrl, botUserId: 99 } })
   const at = posted.length
   const response = await asAda(app, 'POST', '/tasks', {
@@ -252,8 +252,8 @@ async function reviewTask(options: { id?: string; manual?: boolean; assigned?: b
   await card(/Retry exports/)
   if (options.manual) assert.ok((await asAda(app, 'POST', path + '/block', { reason: 'Ask the owner' })).ok)
   let delivery = 0
-  const change = async (action: string, approved: boolean, votes = approved ? [user] : []) => {
-    answers[api + '/approvals'] = { approved, approvals_left: approved ? 0 : 1, approved_by: votes.map((user) => ({ user, approved_at })) }
+  const change = async (action: string, approved: boolean, approved_by = approved ? [vote] : []) => {
+    answers[api + '/approvals'] = { approved, approvals_left: approved ? 0 : 1, approved_by }
     const response = await app(new Request(URL_ + '/webhooks/gitlab', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-gitlab-event': 'Merge Request Hook', 'x-gitlab-token': 'fixture', 'idempotency-key': String(++delivery) },
@@ -274,7 +274,7 @@ async function reviewTask(options: { id?: string; manual?: boolean; assigned?: b
     assert.ok(response.ok)
     await until(app, id, ({ message }) => !message.labels['review.sync'])
   }
-  return { card, change, claim, item, state, user, refresh }
+  return { card, change, claim, item, state, user, vote, refresh }
 }
 
 test('the original review card follows a reviewer, release and result-less completion without an approval', async () => {
@@ -292,13 +292,19 @@ test('the original review card follows a reviewer, release and result-less compl
 })
 
 test('only full GitLab approval completes the matching request, and losing it updates the same card', async () => {
-  const { card, change, state, user, refresh } = await reviewTask()
-  await change('approval', false, [user])
+  const { card, change, state, user, vote, refresh } = await reviewTask()
+  await change('approval', false, [vote])
   await state('ready', 'partial')
   await card(/partial/i)
   await change('approved', true, [])
   await state('ready', 'pending')
-  await change('approved', true)
+  await change('approved', true, [{ user }])
+  await state('ready', 'unverified')
+  await card(/check approval on GitLab/i)
+  await change('approval', true, [vote, { user: { ...user, id: 9 }, approved_at: '2026-03-01T12:00:00Z' }])
+  await state('ready', 'retained')
+  await card(/open for review.*earlier vote/i)
+  await change('unapproval', true)
   assert.equal((await state('completed', 'approved')).message.labels.reviewer, undefined)
   await card(/reviewed.*approved/i)
   await change('unapproved', false)
@@ -307,15 +313,6 @@ test('only full GitLab approval completes the matching request, and losing it up
   const { replies } = await state('completed', 'pending')
   await card(/reviewed.*approval needed/i)
   assert.deepEqual(replies, [])
-})
-
-test('an approval retained across a push or missing a timestamp leaves the new review open', async () => {
-  for (const voteTime of ['2026-03-01T12:00:00Z', undefined]) {
-    const { card, change, state } = await reviewTask({ voteTime })
-    await change('approved', true)
-    await state('ready', voteTime ? 'retained' : 'unverified')
-    await card(voteTime ? /open for review.*earlier vote/i : /check approval on GitLab/i)
-  }
 })
 
 test('only the exact CLI request key opts in, and approval respects manual holds and assignments', async () => {

@@ -188,11 +188,11 @@ sync's does:
 | GitLab event | What the board does |
 | --- | --- |
 | Merge request opened | A root `MR !<iid>: <title>` with its link, labelled `mr=<project path>!<iid>`, `author=<username>`, `head=<sha>` and `state=open` or `state=draft` |
-| New commits | Sets `head` and clears `review` and the merge request's `ci.<project ID>-<iid>.*`, with no reply, unless the pipeline for the new head commit has already failed |
+| New commits | Sets `head` and clears `review`, `review.first_vote` and the merge request's `ci.<project ID>-<iid>.*`, with no reply, unless the pipeline for the new head commit has already failed |
 | Marked ready or draft | Sets `state` |
 | Title changed | Edits the root to say the new title |
 | Reviewers assigned or removed | The `reviewers` label follows GitLab's reviewer list. Assignees have no effect. |
-| Approved by someone | A reply ("approved by ada"). The `review` label shows `partial` or `approved` from GitLab and clears when approvals are lost |
+| Approved by someone | A reply ("approved by ada"). The `review` label shows `partial` or `approved` and clears when approvals are lost. `review.first_vote` tracks the earliest vote on a fully approved MR when GitLab provides the dates. |
 | Merged, closed | A reply ("merged by julian", "closed by ada") and `state=merged` or `state=closed` |
 | Reopened | A reply ("reopened by ada") and `state=open` or `state=draft` |
 | Pipeline failed or canceled | A reply from GitLab CI ("pipeline failed on acme/platform/web!7 at a1b2c3d4: <link>") and `ci.<project ID>-<iid>.pipeline=failed` or `canceled` |
