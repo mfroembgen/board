@@ -57,44 +57,63 @@ function validThread(space: string, name: string | null | undefined): name is st
   return !!name && name.startsWith(`${space}/threads/`) && /^spaces\/[\w-]+\/threads\/[\w-]+$/.test(name)
 }
 
-const gitlabStatus = new Map([
-  ['approved', 'GitLab approved'], ['partial', 'Partial approval'], ['pending', 'Approval needed'],
-  ['retained', 'GitLab approved with an earlier vote'], ['unverified', 'Check approval on GitLab'],
-  ['closed', 'MR closed'], ['merged', 'MR merged'], ['draft', 'Draft MR'], ['superseded', 'New commit pushed'],
+const gitlabStatus = new Map<string, [string, string]>([
+  ['pending', ['🔎', 'GitLab approval needed']],
+  ['partial', ['🔎', 'Partial GitLab approval']],
+  ['retained', ['🔎', 'GitLab approved with an earlier vote']],
+  ['approved', ['✅', 'GitLab approved']],
+  ['unverified', ['⚠️', 'Check approval on GitLab']],
+  ['closed', ['⏸️', 'MR closed']],
+  ['merged', ['✅', 'MR merged']],
+  ['draft', ['⏸️', 'Draft MR']],
+  ['superseded', ['🔄', 'New commit pushed']],
 ])
 
 function reviewStatus({ labels, task }: Readonly<MessageView>, state: string = task!.state) {
   const { review, reviewers, reviewer } = labels
-  const gitlab = gitlabStatus.get(review)
-  const assigned = reviewers && !['closed', 'merged', 'approved', 'superseded'].includes(review)
-  const activity: Record<string, string> = {
-    claimed: reviewer ? 'In review with @' + reviewer : 'In review',
-    completed: reviewer ? 'Reviewed by @' + reviewer : 'Reviewed',
-    blocked: task?.blocked?.kind === 'gitlab.review' ? '' : 'Blocked',
-    canceled: 'Canceled',
-    failed: 'Failed',
-    waiting: 'Waiting',
-    ready: !assigned && (!gitlab || ['pending', 'partial', 'retained'].includes(review)) ? 'Open for review' : '',
+  const [icon, gitlab] = gitlabStatus.get(review) ?? ['🔎', '']
+  const assigned = reviewers && !['closed', 'merged', 'approved', 'superseded'].includes(review) ? 'Assigned to ' + reviewers : ''
+  const line = (emoji: string, ...parts: string[]) => ({ emoji, parts: parts.filter(Boolean) })
+
+  switch (state) {
+    case 'claimed':
+      return line('👀', reviewer ? 'In review with @' + reviewer : 'In review', assigned, gitlab)
+    case 'completed': {
+      const by = reviewer && 'Reviewed by @' + reviewer
+      if (review === 'approved' || review === 'merged') return line(icon, gitlab, by || 'Review complete')
+      return line('📝', by || 'Reviewed', assigned, gitlab)
+    }
+    case 'blocked':
+      if (task?.blocked?.kind !== 'gitlab.review') return line('⏸️', 'Blocked', assigned, gitlab)
+      if (review === 'superseded') return line(icon, gitlab, 'Previous request on hold')
+      return line('⏸️', assigned, gitlab, 'Board on hold')
+    case 'canceled': return line('🚫', 'Canceled', assigned, gitlab)
+    case 'failed': return line('⚠️', 'Failed', assigned, gitlab)
+    case 'waiting': return line('⏳', 'Waiting', assigned, gitlab)
+    case 'ready':
+      if (assigned) return line('👤', assigned, gitlab)
+      if (!gitlab || ['pending', 'partial', 'retained'].includes(review)) return line(icon, 'Open for review', gitlab)
+      return line(icon, gitlab)
+    default: return line('🔎', 'Review requested', assigned, gitlab)
   }
-  const progress = Object.hasOwn(activity, state) ? activity[state] : ''
-  return [progress, assigned && 'Assigned to ' + reviewers, gitlab].filter(Boolean).join(' · ') || 'Review requested'
 }
 
-function reviewCard(review: NonNullable<ReturnType<typeof reviewOf>>, requester: string, id: string, url: string, status: string) {
-  const bold = (value: string) => `<b>${value.replace(/\s+/g, ' ').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</b>`
-  const icon = (name: string) => ({ materialIcon: { name } })
-  const open = (url: string) => ({ openLink: { url } })
-  const decoratedText = {
-    startIcon: icon('rate_review'),
-    text: `${bold(review.title)}<br>Review requested by ${bold(requester)}<br>${bold(status)}`,
-    wrapText: true,
-    bottomLabel: review.mr.replace('!', ' · !'),
-  }
+function reviewCard(review: NonNullable<ReturnType<typeof reviewOf>>, requester: string, url: string, status: ReturnType<typeof reviewStatus>) {
+  const escape = (value: string) => value.replace(/\s+/g, ' ').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  const bold = (value: string) => `<b>${escape(value)}</b>`
+  const [first, ...rest] = status.parts
+  const text = [
+    bold(review.title),
+    `${review.mr.replace('!', ' · !')} · Requested by ${bold(requester)}`,
+    [`${status.emoji} ${bold(first)}`, ...rest.map(escape)].join(' · '),
+  ].join('<br>')
+  const gitlab = { iconUrl: 'https://about.gitlab.com/images/press/gitlab-logo-500-rgb.png' }
+  const board = { materialIcon: { name: 'assignment' } }
   const buttons = [
-    { text: 'Open in GitLab', type: 'FILLED', icon: icon('open_in_new'), onClick: open(review.url) },
-    { text: `Board task #${id}`, onClick: open(url) },
+    { text: 'GitLab', type: 'FILLED', icon: gitlab, onClick: { openLink: { url: review.url } } },
+    { text: 'Board', icon: board, onClick: { openLink: { url } } },
   ]
-  const widgets = [{ decoratedText }, { divider: {} }, { buttonList: { buttons } }]
+  const widgets = [{ decoratedText: { text, wrapText: true } }, { divider: {} }, { buttonList: { buttons } }]
   return { cardId: 'review', card: { sections: [{ widgets }] } }
 }
 
@@ -212,12 +231,12 @@ export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops
       delivery.requestId = hash('sha256', JSON.stringify([endpointUrl, sync.target, message.thread, message.id, message.createdAt]))
       if (message.re !== null || !message.task) return provider.render(input)
       if (task) {
-        delivery.cards = current ? [reviewCard(current, input.label, task.id, taskUrl(task), reviewStatus(task))] : []
+        delivery.cards = current ? [reviewCard(current, input.label, taskUrl(task), reviewStatus(task))] : []
         delivery.notes = task.attachments.length > 0
       }
       const review = reviewOf(message, gitlabBase)
       if (!review) return `${provider.render(input)}\n\n${taskUrl(message)}`
-      const status = reviewStatus(message, message.labels.progress ?? 'ready')
+      const status = reviewStatus(message, message.labels.progress ?? 'ready').parts.join(' · ')
       const preview = message.attachments.length ? status : `Review requested by ${input.label} · ${review.mr} · ${review.title} · ${status}`
       return escapeMarkdown(preview.replace(/\s+/g, ' ').replaceAll('<', '‹').replaceAll('>', '›'))
     }
