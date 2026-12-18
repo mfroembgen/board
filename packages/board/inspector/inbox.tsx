@@ -79,14 +79,14 @@ export function Inbox(props: { state: State; now: number; lead: ReactNode; where
     if (document.visibilityState === 'visible') void board.readOpened(openId)
   }, [openId, openUnread, state.inbox.paused])
 
-  // The page is always at an item: with none named, or one that's gone, the first unread, or else the list's first.
+  // With no thread or item open, show the first unread, or else the list's first.
   const listed = older.all !== undefined
   useEffect(() => {
-    if (!listed || refused !== null || item || asked === END) return
+    if (!listed || refused !== null || where.thread !== null || item || asked === END) return
     const first = narrow() ? null : (nextUnread(board.getState(), null, Date.now()) ?? inboxRows(board.getState(), list, Date.now())[0] ?? null)
     if (first) navigate(at(first), true)
     else if (asked !== null) navigate(here({ params: { item: null } }), true)
-  }, [listed, refused, asked, item === undefined, rows.length > 0])
+  }, [listed, refused, where.thread, asked, item === undefined, rows.length > 0])
 
   /** On to the next unread item after this one, or to the end of the pass: past what the page holds, the unread list's next page says. */
   const move = () => void board.nextUnread(shown.current).then((next) => navigate(at(next)))
