@@ -192,7 +192,7 @@ sync's does:
 | Marked ready or draft | Sets `state` |
 | Title changed | Edits the root to say the new title |
 | Reviewers assigned or removed | The `reviewers` label follows GitLab's reviewer list. Assignees have no effect. |
-| Approved by someone | A reply ("approved by ada"). The `review` label shows `partial` or `approved` and clears when approvals are lost. `review.first_vote` tracks the earliest vote on a fully approved MR when GitLab provides the dates. |
+| Approved by someone | A reply ("approved by ada"). The `review` label shows `partial` or `approved` and clears when approvals are lost. `review.first_vote` shows the earliest dated vote on a fully approved MR, or `none` when GitLab confirms there are no votes. |
 | Merged, closed | A reply ("merged by julian", "closed by ada") and `state=merged` or `state=closed` |
 | Reopened | A reply ("reopened by ada") and `state=open` or `state=draft` |
 | Pipeline failed or canceled | A reply from GitLab CI ("pipeline failed on acme/platform/web!7 at a1b2c3d4: <link>") and `ci.<project ID>-<iid>.pipeline=failed` or `canceled` |
@@ -218,7 +218,7 @@ approval events, can create roots for items that are already closed. Title
 edits, draft changes, new commits, approval removals, and pipeline events
 can create roots when the webhook says the item is open. A lifecycle root is
 attributed to the actor or to GitLab CI for a pipeline. The mirror owns
-`state`, `head`, `review`, `author`, and `ci.*` on those roots, and unsets
+`state`, `head`, `review`, `review.first_vote`, `reviewers`, `author` and `ci.*` on those roots, and unsets
 `author` when GitLab returns the author without a username.
 The adapter passes new public comments and their emoji. Comment edits and
 deletes, system notes, and internal and confidential notes stay on GitLab. Point the webhook

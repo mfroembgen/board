@@ -293,15 +293,19 @@ test('the original review card follows a reviewer, release and result-less compl
 
 test('only full GitLab approval completes the matching request, and losing it updates the same card', async () => {
   const { card, change, state, user, vote, refresh } = await reviewTask()
+  const earlier = { user: { ...user, id: 9 }, approved_at: '2026-03-01T12:00:00Z' }
+  await change('open', true, [earlier])
+  await state('ready', 'retained')
+  await change('unapproval', true, [])
+  await state('ready', 'pending')
+  await card(/approval needed/i)
   await change('approval', false, [vote])
   await state('ready', 'partial')
   await card(/partial/i)
-  await change('approved', true, [])
-  await state('ready', 'pending')
   await change('approved', true, [{ user }])
   await state('ready', 'unverified')
   await card(/check approval on GitLab/i)
-  await change('approval', true, [vote, { user: { ...user, id: 9 }, approved_at: '2026-03-01T12:00:00Z' }])
+  await change('approval', true, [vote, earlier])
   await state('ready', 'retained')
   await card(/open for review.*earlier vote/i)
   await change('unapproval', true)

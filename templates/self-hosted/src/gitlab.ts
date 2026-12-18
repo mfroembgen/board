@@ -361,6 +361,7 @@ export function gitlab(
     if (approved || voted) labels.review = approved ? 'approved' : 'partial'
     // Removing a vote carried over from a push can leave GitLab's overall approval unchanged.
     if (approved && Number.isFinite(first)) labels['review.first_vote'] = new Date(first).toISOString()
+    if (votes.approved_by?.length === 0) labels['review.first_vote'] = 'none'
     return { approved, voted, first, labels }
   }
 
