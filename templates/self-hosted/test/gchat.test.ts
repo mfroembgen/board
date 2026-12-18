@@ -35,7 +35,12 @@ const answers: Record<string, unknown> = {
   'https://www.googleapis.com/service_accounts/v1/metadata/x509/chat@system.gserviceaccount.com': { chat: cert },
   'https://www.googleapis.com/oauth2/v1/certs': { google: cert },
 }
-const posted: { url: URL; body: { text: string; thread?: { name?: string; threadKey?: string } } }[] = []
+type ChatPost = {
+  text: string
+  thread?: { name?: string; threadKey?: string }
+  accessoryWidgets?: { buttonList: { buttons: { onClick: { openLink: { url: string } } }[] } }[]
+}
+const posted: { url: URL; body: ChatPost }[] = []
 const createResponses: Response[] = []
 const answer = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(input instanceof Request ? input.url : input)
@@ -50,6 +55,10 @@ const answer = async (input: RequestInfo | URL, init?: RequestInit) => {
       name: `${space}/messages/m1.${id}`,
       thread: body.thread?.name ? body.thread : { name: `${space}/threads/t1` },
     })
+  }
+  if (url.origin === 'https://chat.googleapis.com' && init?.method === 'PATCH') {
+    posted.push({ url, body: JSON.parse(String(init.body)) })
+    return Response.json({ name: url.pathname.slice(4) })
   }
   const found = answers[url.href]
   return found ? Response.json(found) : new Response('not found', { status: 404 })
@@ -156,6 +165,34 @@ test('a board task starts one Chat thread for Board replies and signed add-on me
   assert.deepEqual(roots.map((message) => message.id), [root.id])
   assert.ok(!JSON.stringify(await inbox(app, 'gchat')).includes(first.body.thread.threadKey))
   assert.equal(posted.length, at + 2)
+})
+
+test('a review in the configured GitLab opens the MR and Board task from Chat, and an edit clears stale buttons', async () => {
+  const app = board({ ...syncFromEnv(threadEnv), gitlab: { token: 'test', webhookSecret: 'fixture', apiUrl: 'https://gitlab.test/team/api/v4' } })
+  const at = posted.length
+  const head = 'a'.repeat(40)
+  const url = 'https://gitlab.test/team/acme/web/-/merge_requests/42'
+  const text = `Review Retry failed exports\n${url}\n${head}`
+  const response = await asAda(app, 'POST', '/tasks', { channel: 'support', id: 'check-review', text, labels: { mr: 'acme/web!42', head } })
+  assert.ok(response.ok)
+  const { task } = (await response.json()) as { task: MessageView }
+  const first = await eventually(async () => posted[at])
+  assert.match(first.body.text, /Retry failed exports/)
+  assert.match(first.body.text, /ada/i)
+  assert.ok(first.body.text.includes('acme/web!42'))
+  assert.doesNotMatch(first.body.text, /https:|[a-f0-9]{40}/)
+  assert.deepEqual(first.body.accessoryWidgets?.[0]?.buttonList.buttons.map((b) => b.onClick.openLink.url), [url, `https://board.test/?thread=${task.id}`])
+  assert.equal((await thread(app, task.id)).message.text, text)
+
+  assert.ok((await asAda(app, 'POST', '/messages', { re: task.id, text: 'Checking' })).ok)
+  const reply = await eventually(async () => posted[at + 1])
+  assert.equal(reply.body.accessoryWidgets, undefined)
+  assert.ok((await asAda(app, 'POST', `/messages/${task.id}/edit`, { text: text.replace('gitlab.test', 'other.test') })).ok)
+  const edit = await eventually(async () => posted[at + 2])
+  assert.equal(edit.url.pathname, '/v1/spaces/AAAA/messages/m1.m1')
+  assert.ok(edit.url.searchParams.get('updateMask')?.includes('accessoryWidgets'))
+  assert.deepEqual(edit.body.accessoryWidgets, [])
+  assert.match(edit.body.text, /other\.test/)
 })
 
 test('only local posts to the configured channel start threads', async () => {

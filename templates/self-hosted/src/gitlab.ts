@@ -272,11 +272,16 @@ function sameSecret(expected: string, given: string | null): boolean {
 
 const withoutQuickActions = (markdown: string) => markdown.replace(/^(\s*)\//gm, '$1\\/')
 
-const escapeMarkdown = (text: string) => text.replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g, '\\$&')
+export const escapeMarkdown = (text: string) => text.replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g, '\\$&')
 
 const keptOnly = (emit: Receive, projectIds: number[] = []): Receive => (received) => {
   const kept = received.event.kind === 'lifecycle' ? (received.raw as Kept) : null
   return emit({ ...received, raw: { ...kept, projectIds } })
+}
+
+export function gitlabBase(apiUrl: string) {
+  const api = new URL(apiUrl)
+  return api.origin + api.pathname.replace(/\/api\/v4\/?$/, '')
 }
 
 export function gitlab(
@@ -292,8 +297,7 @@ export function gitlab(
     apiUrl: options.apiUrl,
     ...(options.botUserId ? { botUserId: options.botUserId } : {}),
   })
-  const api = new URL(options.apiUrl)
-  const profileBase = api.origin + api.pathname.replace(/\/api\/v4\/?$/, '')
+  const profileBase = gitlabBase(options.apiUrl)
   const excludedPaths = (options.excludedPaths ?? []).map((path) => path.toLowerCase())
   const checkExclusions = excludedPaths.length > 0
   drops.exclusions('gitlab', excludedPaths)
