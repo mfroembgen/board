@@ -1,6 +1,6 @@
 import type { MessageView, Watcher } from '@vercel/board'
 import type { ResolveIdentities } from '@vercel/board/backend-local'
-import type { SyncProvider } from '@vercel/board/sync'
+import { reviewWatcher } from './reviews.ts'
 import type { Drops } from './drops.ts'
 import { gchat, type GoogleChatSync } from './gchat.ts'
 import { gitlab, gitlabBase, type GitLabSync } from './gitlab.ts'
@@ -76,11 +76,20 @@ export function syncFromEnv(env: Env): SyncOptions {
   return options
 }
 
-export function syncEntries(options: SyncOptions, boardUrl: string, drops: Drops, rootOf: (message: string) => Promise<MessageView>, resolveIdentities?: ResolveIdentities): Record<string, SyncProvider> {
-  return {
-    ...(options.gitlab ? { gitlab: gitlab(options.gitlab, drops, rootOf, resolveIdentities) } : {}),
-    ...(options.gchat ? { gchat: gchat(options.gchat, `${boardUrl.replace(/\/+$/, '')}/webhooks/gchat`, drops, options.gitlab && gitlabBase(options.gitlab.apiUrl)) } : {}),
+export function syncEntries(options: SyncOptions, boardUrl: string, drops: Drops, rootOf: (message: string) => Promise<MessageView>, resolveIdentities?: ResolveIdentities) {
+  const source = options.gitlab && gitlab(options.gitlab, drops, rootOf, resolveIdentities)
+  const base = options.gitlab && gitlabBase(options.gitlab.apiUrl)
+  const sync = {
+    ...(source ? { gitlab: source } : {}),
+    ...(options.gchat ? { gchat: gchat(options.gchat, `${boardUrl.replace(/\/+$/, '')}/webhooks/gchat`, drops, base) } : {}),
   }
+  const channels = new Set<string>()
+  for (const space of options.gchat?.threadSpaces ?? []) {
+    const channel = options.gchat?.channelsBySpace?.[space]
+    if (channel) channels.add(channel)
+  }
+  const watch: Record<string, Watcher> = source && base && channels.size ? { reviews: reviewWatcher(base, channels, source.readReview) } : {}
+  return { sync, watch }
 }
 
 export function triage(channel: string): Watcher {

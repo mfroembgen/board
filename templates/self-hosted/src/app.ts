@@ -103,13 +103,15 @@ export function createApp(options: AppOptions) {
     const thread = await team.thread(message)
     return thread.message
   }
+  const { sync, watch } = syncEntries(options.sync ?? {}, options.url, dropped, rootOf, resolve)
   const team = board({
     backend: boardLocal.local({ ...(dir !== null ? { dir } : { memory: true }), identities: resolve }),
     url: options.url,
     basePath,
     authenticate: async (request) => (await people.authenticate(request)) ?? (await machines(request)),
-    sync: syncEntries(options.sync ?? {}, options.url, dropped, rootOf, resolve),
+    sync,
     watch: {
+      ...watch,
       ...(triageChannel ? { triage: triage(triageChannel) } : {}),
       ...notifyWatchers(options.notify ?? []),
     },

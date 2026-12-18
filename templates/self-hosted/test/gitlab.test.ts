@@ -576,18 +576,23 @@ test("a fork's pipeline lands on the target project's merge request when both pr
   assert.match(repliesOf(failed)[0]!, /^pipeline failed on acme\/platform\/web!7 at a1b2c3d4: https:\/\/gitlab\.test\/acme\/forks\/web\/-\/pipelines\/400$/)
 })
 
-test('a new commit on a merge request moves its head and clears its pipeline labels', async () => {
+test('a new commit on a merge request moves its head and clears its review and pipeline labels', async () => {
   const app = board({ gitlab: gitlabSync() })
   await gitlabHook(app, 'Merge Request Hook', mergeRequest('open'))
   const root = await mergeRequestRoot(app)
   setItem('/projects/42/merge_requests/7', { head_pipeline: { id: 300, status: 'failed', sha: 'a1b2c3d4e5f6a7b8' } })
   await gitlabHook(app, 'Pipeline Hook', pipeline(300, 'failed'))
   await until(app, root.id, ({ message }) => message.labels['ci.42-7.pipeline'] === 'failed')
+  setItem('/projects/42/merge_requests/7/approvals', { approved: true })
+  await gitlabHook(app, 'Merge Request Hook', mergeRequest('approved', { by: 'ada' }))
+  await until(app, root.id, ({ message }) => message.labels.review === 'approved')
+  api['/projects/42/merge_requests/7/approvals'] = new Response(null, { status: 403 })
   setItem('/projects/42/merge_requests/7', { sha: 'b2c3d4e5f6a7b8c9', head_pipeline: { id: 301, status: 'running', sha: 'b2c3d4e5f6a7b8c9' } })
   await gitlabHook(app, 'Merge Request Hook', mergeRequest('update', { oldrev: 'a1b2c3d4e5f6a7b8' }))
   const pushed = await until(app, root.id, ({ message }) => message.labels.head === 'b2c3d4e5f6a7b8c9')
   assert.equal(pushed.message.labels['ci.42-7.pipeline'], undefined)
-  assert.equal(pushed.replies.length, 1)
+  assert.equal(pushed.message.labels.review, undefined)
+  assert.equal(pushed.replies.length, 2)
 })
 
 test("a push GitLab sends after the new head's pipeline has failed keeps that failure", async () => {
