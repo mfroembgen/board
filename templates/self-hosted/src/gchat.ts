@@ -7,6 +7,7 @@ import { chatSdk } from '@vercel/board/sync-chat-sdk'
 import { convertEmojiPlaceholders, type AdapterPostableMessage } from 'chat'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import type { Drops } from './drops.ts'
+import { escapeMarkdown } from './gitlab.ts'
 
 export type GoogleChatSync = {
   credentials: { client_email: string; private_key: string }
@@ -55,7 +56,29 @@ function validThread(space: string, name: string | null | undefined): name is st
   return !!name && name.startsWith(`${space}/threads/`) && /^spaces\/[\w-]+\/threads\/[\w-]+$/.test(name)
 }
 
-type Delivery = { space: string; requestId: string }
+function reviewOf(message: Readonly<MessageView>, base?: string) {
+  if (!base?.startsWith('https://')) return
+  const { mr, head } = message.labels
+  const match = /^((?:[\w-][\w.-]*\/)+[\w-][\w.-]*)!([1-9]\d*)$/.exec(mr)
+  if (!match || !/^[a-f0-9]{40}$/.test(head)) return
+  const lines = message.text.split('\n')
+  if (lines.length !== 3 || !lines[0].startsWith('Review ') || lines[2] !== head) return
+  const url = `${base}/${match[1]}/-/merge_requests/${match[2]}`
+  const title = lines[0].slice(7).trim()
+  if (title && lines[1] === url) return { title, url, mr }
+}
+
+function reviewButtons(mergeRequest: string, task: string) {
+  const link = (text: string, url: string) => ({ text, onClick: { openLink: { url } } })
+  return [{ buttonList: { buttons: [link('Open in GitLab', mergeRequest), link('View Board task', task)] } }]
+}
+
+type Delivery = { space: string; requestId: string; widgets?: ReturnType<typeof reviewButtons> }
+
+function messageFailure(action: string, error: unknown): never {
+  const status = (error as { response?: { status?: number } })?.response?.status
+  throw new Error(`Google Chat message ${action} failed${status ? ` (${status})` : ''}`)
+}
 
 class BoardChatAdapter extends GoogleChatAdapter {
   readonly boardThread = new AsyncLocalStorage<Delivery>()
@@ -74,17 +97,33 @@ class BoardChatAdapter extends GoogleChatAdapter {
     return this.sendText(delivery, message, threadName)
   }
 
-  private async sendText({ space: spaceName, requestId }: Delivery, message: AdapterPostableMessage, threadName?: string) {
-    const text = convertEmojiPlaceholders(this.formatConverter.renderPostable(message), 'gchat')
+  private text(message: AdapterPostableMessage) {
+    return convertEmojiPlaceholders(this.formatConverter.renderPostable(message), 'gchat')
+  }
+
+  override async editMessage(threadId: string, messageId: string, message: AdapterPostableMessage) {
+    const delivery = this.boardThread.getStore()
+    if (!delivery?.widgets) return super.editMessage(threadId, messageId, message)
+    const { spaceName } = this.decodeThreadId(threadId)
+    const space = /^(spaces\/[\w-]+)\/messages\/[\w-]+(?:\.[\w-]+)*$/.exec(messageId)?.[1]
+    if (space !== delivery.space || spaceName !== space) throw new Error('Missing or mismatched Google Chat message')
+    const { data } = await this.chatApi.spaces.messages.patch({
+      name: messageId,
+      updateMask: 'text,accessoryWidgets',
+      requestBody: { text: this.text(message), accessoryWidgets: delivery.widgets },
+    }).catch((error: unknown) => messageFailure('update', error))
+    return { id: messageId, threadId, raw: data }
+  }
+
+  private async sendText({ space: spaceName, requestId, widgets }: Delivery, message: AdapterPostableMessage, threadName?: string) {
+    const text = this.text(message)
+    const accessoryWidgets = !threadName && widgets?.length ? widgets : undefined
     const { data } = await this.chatApi.spaces.messages.create({
       parent: spaceName,
       requestId,
       messageReplyOption: 'REPLY_MESSAGE_OR_FAIL',
-      requestBody: { text, thread: threadName ? { name: threadName } : { threadKey: 'board-' + requestId } },
-    }).catch((error: unknown) => {
-      const status = (error as { response?: { status?: number } })?.response?.status
-      throw new Error(status ? `Google Chat message creation failed (${status})` : 'Google Chat message creation failed')
-    })
+      requestBody: { text, accessoryWidgets, thread: threadName ? { name: threadName } : { threadKey: 'board-' + requestId } },
+    }).catch((error: unknown) => messageFailure('creation', error))
     const thread = data.thread?.name ?? threadName
     if (!validThread(spaceName, thread) || (threadName && thread !== threadName) || !data.name?.startsWith(`${spaceName}/messages/`))
       throw new Error('Google Chat returned no matching message and thread')
@@ -92,7 +131,7 @@ class BoardChatAdapter extends GoogleChatAdapter {
   }
 }
 
-export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops): SyncProvider {
+export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops, gitlabBase?: string): SyncProvider {
   const identity = `service-${options.projectNumber}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com`
   const adapter = new BoardChatAdapter({
     credentials: options.credentials,
@@ -114,6 +153,11 @@ export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops
   }
   const canStart = (space: string, message: MessageView) =>
     spaces.get(space) === message.channel && !message.origin && message.from === null
+  const taskUrl = (id: string) => {
+    const url = new URL('/', endpointUrl)
+    url.searchParams.set('thread', id)
+    return url.href
+  }
   const mappedOnly: SyncFn = async (sync) => {
     if (sync.direction === 'out' && sync.target === null) {
       for (const space of threadSpaces) if (canStart(space, sync.message)) await sync.start(space)
@@ -131,15 +175,21 @@ export function gchat(options: GoogleChatSync, endpointUrl: string, drops: Drops
     if (sync.target !== `${sync.key}:${space}`) return sync.deliver()
     if (sync.event.type === 'thread.synced' && (!threadSpaces.has(space) || !canStart(space, sync.message)))
       return drops.record('gchat', 'excluded_target')
-    const delivery = { space, requestId: '' }
+    const delivery: Delivery = { space, requestId: '' }
+    if (sync.message.re === null && sync.message.task) {
+      const review = reviewOf(sync.message, gitlabBase)
+      delivery.widgets = review ? reviewButtons(review.url, taskUrl(sync.message.id)) : []
+    }
     const render: Renderer = (input) => {
       const { message } = input
       delivery.requestId = hash('sha256', JSON.stringify([endpointUrl, sync.target, message.thread, message.id, message.createdAt]))
-      const text = provider.render(input)
-      if (message.re !== null || !message.task) return text
-      const url = new URL('/', endpointUrl)
-      url.searchParams.set('thread', message.id)
-      return `${text}\n\n${url.href}`
+      if (message.re !== null || !message.task) return provider.render(input)
+      const review = reviewOf(message, gitlabBase)
+      if (review) {
+        const plain = (value: string) => escapeMarkdown(value.replace(/\s+/g, ' ').replaceAll('<', '‹').replaceAll('>', '›'))
+        return `**${plain(review.title)}**\nReview requested by ${plain(input.label)}\n${plain(review.mr)}`
+      }
+      return `${provider.render(input)}\n\n${taskUrl(message.id)}`
     }
     return adapter.boardThread.run(delivery, () => sync.deliver({ render }))
   }

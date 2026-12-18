@@ -266,6 +266,13 @@ and posts marked `noSync` stay out. Board sends replies to the thread
 Google returned. If the thread disappears, delivery fails. To send a
 reply back to Board, mention the Chat app in the thread.
 
+For GitLab review tasks, Chat shows the title, requester and merge request
+reference with buttons for GitLab and Board. The commit stays on Board.
+Use the labels `mr=acme/web!42` and `head=<full commit SHA>` and three lines
+of text, `Review <title>`, the merge request URL and the same SHA. The URL
+must match the configured GitLab site over HTTPS. Other tasks keep their
+plain text and Board link.
+
 If a reply arrives before Board records the Chat thread, the app's
 thread key tells Board to wait for the receipt. Without the key, an
 early reply can create a separate Board post. After a restart, the

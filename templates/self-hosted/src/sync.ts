@@ -3,7 +3,7 @@ import type { ResolveIdentities } from '@vercel/board/backend-local'
 import type { SyncProvider } from '@vercel/board/sync'
 import type { Drops } from './drops.ts'
 import { gchat, type GoogleChatSync } from './gchat.ts'
-import { gitlab, type GitLabSync } from './gitlab.ts'
+import { gitlab, gitlabBase, type GitLabSync } from './gitlab.ts'
 
 export type { GitLabSync, GoogleChatSync }
 
@@ -79,7 +79,7 @@ export function syncFromEnv(env: Env): SyncOptions {
 export function syncEntries(options: SyncOptions, boardUrl: string, drops: Drops, rootOf: (message: string) => Promise<MessageView>, resolveIdentities?: ResolveIdentities): Record<string, SyncProvider> {
   return {
     ...(options.gitlab ? { gitlab: gitlab(options.gitlab, drops, rootOf, resolveIdentities) } : {}),
-    ...(options.gchat ? { gchat: gchat(options.gchat, `${boardUrl.replace(/\/+$/, '')}/webhooks/gchat`, drops) } : {}),
+    ...(options.gchat ? { gchat: gchat(options.gchat, `${boardUrl.replace(/\/+$/, '')}/webhooks/gchat`, drops, options.gitlab && gitlabBase(options.gitlab.apiUrl)) } : {}),
   }
 }
 
