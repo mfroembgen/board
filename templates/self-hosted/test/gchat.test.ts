@@ -40,8 +40,8 @@ type ChatPost = {
   thread?: { name?: string; threadKey?: string }
   fallbackText?: string
   cardsV2?: { card: { sections: { widgets: {
-    decoratedText?: { text: string; wrapText: boolean; bottomLabel: string }
-    buttonList?: { buttons: { text: string; onClick: { openLink: { url: string } } }[] }
+    decoratedText?: { text: string; wrapText: boolean }
+    buttonList?: { buttons: { text: string; icon: { iconUrl?: string; materialIcon?: { name: string } }; onClick: { openLink: { url: string } } }[] }
   }[] }[] } }[]
   accessoryWidgets?: unknown[]
 }
@@ -186,12 +186,13 @@ test('a review card opens the MR and its Board channel thread and clears on a mi
   const heading = widgets?.find((w) => w.decoratedText)?.decoratedText
   assert.ok(heading)
   assert.match(heading.text, /Retry &lt;exports&gt; &amp; imports/)
-  assert.match(heading.text, /<br>Review requested by <b>ada<\/b>/i)
+  assert.match(heading.text, /<br>acme\/web · !42 · Requested by <b>ada<\/b><br>🔎 <b>Open for review<\/b>/i)
   assert.equal(heading.wrapText, true)
-  assert.match(heading.bottomLabel, /acme\/web.*!42/)
   const buttons = widgets?.find((w) => w.buttonList)?.buttonList?.buttons
   assert.deepEqual(buttons?.map((b) => b.onClick.openLink.url), [url, `https://board.test/c/support?thread=${task.id}`])
-  assert.ok(buttons?.[1].text.includes(`#${task.id}`))
+  assert.deepEqual(buttons?.map((b) => b.text), ['GitLab', 'Board'])
+  assert.equal(buttons?.[0].icon.iconUrl, 'https://about.gitlab.com/images/press/gitlab-logo-500-rgb.png')
+  assert.equal(buttons?.[1].icon.materialIcon?.name, 'assignment')
   assert.ok(!first.body.text)
   assert.match(first.body.fallbackText ?? '', /Retry/)
   assert.ok(!JSON.stringify(first.body).includes(head))
@@ -280,7 +281,7 @@ async function reviewTask(options: { id?: string; manual?: boolean; assigned?: b
 test('the original review card follows a reviewer, release and result-less completion without an approval', async () => {
   const { card, claim, state } = await reviewTask()
   const first = await claim()
-  await card(/in review.*ada/i)
+  await card(/👀 <b>in review.*ada/i)
   await first('release')
   await card(/open for review/i)
   const second = await claim()
@@ -310,12 +311,12 @@ test('only full GitLab approval completes the matching request, and losing it up
   await card(/open for review.*earlier vote/i)
   await change('unapproval', true)
   assert.equal((await state('completed', 'approved')).message.labels.reviewer, undefined)
-  await card(/reviewed.*approved/i)
+  await card(/✅ <b>GitLab approved.*review complete/i)
   await change('unapproved', false)
   await state('completed', 'pending')
   await refresh()
   const { replies } = await state('completed', 'pending')
-  await card(/reviewed.*approval needed/i)
+  await card(/📝 <b>reviewed.*GitLab approval needed/i)
   assert.deepEqual(replies, [])
 })
 
@@ -341,10 +342,10 @@ test('closing a merge request holds the review until reopen, and approval leaves
   const finish = await claim()
   await change('approved', true)
   await state('claimed', 'approved')
-  await card(/in review.*approved/i)
+  await card(/👀 <b>in review.*GitLab approved/i)
   await finish('release')
   await state('completed', 'approved')
-  await card(/reviewed.*approved/i)
+  await card(/✅ <b>GitLab approved.*review complete/i)
 })
 
 test('reviewer assignment, removal, a new head and merge change the queue without a second Chat post', async () => {
@@ -352,7 +353,7 @@ test('reviewer assignment, removal, a new head and merge change the queue withou
   item.reviewers = [user]
   await change('update', false)
   await state('blocked', 'pending')
-  await card(/assigned to @bo/i)
+  await card(/⏸️ <b>assigned to @bo.*on hold/i)
   item.reviewers = []
   await change('update', false)
   await state('ready', 'pending')
@@ -360,7 +361,7 @@ test('reviewer assignment, removal, a new head and merge change the queue withou
   item.sha = 'b'.repeat(40)
   await change('approved', true)
   await state('blocked', 'superseded')
-  await card(/new commit pushed/i)
+  await card(/🔄 <b>new commit pushed.*on hold/i)
   item.sha = 'a'.repeat(40)
   item.state = 'merged'
   await change('merge', false)
